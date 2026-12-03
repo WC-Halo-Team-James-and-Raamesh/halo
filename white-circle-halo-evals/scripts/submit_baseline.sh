@@ -31,11 +31,14 @@ MODEL_REVISION="${MODEL_REVISION:-37561816e66b5b9153b1b64c10968c18c1e6f4a0}"
 HF_JOBS="$HOME/workspace/custom-connectors/custom.huggingface/bin/hf_jobs.py"
 
 case "$LENGTH" in
-  8192)  LABEL="baseline-8k";  TIMEOUT="${TIMEOUT:-2h}";;
-  32768) LABEL="baseline-32k"; TIMEOUT="${TIMEOUT:-4h}";;
-  65536) LABEL="baseline-64k"; TIMEOUT="${TIMEOUT:-6h}";;
+  8192)  LABEL="baseline-8k";  TIMEOUT="2h";;
+  32768) LABEL="baseline-32k"; TIMEOUT="4h";;
+  65536) LABEL="baseline-64k"; TIMEOUT="6h";;
   *) echo "ERROR: unsupported LENGTH=$LENGTH (8192, 32768, or 65536)"; exit 1;;
 esac
+# TIMEOUT is FIXED per length (ChatGPT full-baseline review): no
+# ${TIMEOUT:-...} env override, so a stray TIMEOUT cannot silently
+# change the Job cap for a length.
 
 [ -f "$HF_JOBS" ] || { echo "ERROR: hf_jobs.py not found: $HF_JOBS"; exit 1; }
 

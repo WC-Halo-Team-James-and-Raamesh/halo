@@ -37,11 +37,14 @@ EVAL_DIR="/workspace/evals"
 if [ "$MODE" = "baseline" ]; then
   LENGTH="${LENGTH:?LENGTH must be set for baseline mode (8192, 32768, or 65536)}"
   case "$LENGTH" in
-    8192)  LABEL="baseline-8k";  SAMPLES="${SAMPLES:-25}";;
-    32768) LABEL="baseline-32k"; SAMPLES="${SAMPLES:-50}";;
-    65536) LABEL="baseline-64k"; SAMPLES="${SAMPLES:-50}";;
+    8192)  LABEL="baseline-8k";  SAMPLES=25;;
+    32768) LABEL="baseline-32k"; SAMPLES=50;;
+    65536) LABEL="baseline-64k"; SAMPLES=50;;
     *) echo "ERROR: unsupported LENGTH=$LENGTH for baseline mode"; exit 1;;
   esac
+  # SAMPLES is FIXED per length (ChatGPT full-baseline review): no
+  # ${SAMPLES:-...} env override, so a stray SAMPLES in the environment
+  # cannot silently change the number of examples per task.
   DATA_DIR="/workspace/data/$LABEL"
   OUT_DIR="/workspace/results/$LABEL"
 else
@@ -53,7 +56,15 @@ fi
 nvidia-smi
 python3 -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
 
-pip install -q "vllm" "transformers" "huggingface_hub" "wonderwords" "html2text" "tenacity" "nltk" "datasets" "scipy" "pyyaml" "tqdm" "beautifulsoup4"
+pip install -q "vllm==0.34.0" "transformers>=5.16.1,<5.23.0" "huggingface_hub>=2.0.0" "jinja2>=3.1.6" "wonderwords" "html2text" "tenacity" "nltk" "datasets" "scipy" "pyyaml" "tqdm" "beautifulsoup4"
+# Version pins (ChatGPT full-baseline review, commit fa055af): vllm==0.34.0
+# is the exact version that ran smoke Job #6 successfully. The smoke
+# manifest (which would have recorded the exact transformers version) was
+# lost when the Job #6 upload failed, so transformers is pinned to the
+# range vllm 0.34.0 itself requires (>=5.16.1,<5.23.0) -- the range the
+# smoke run necessarily resolved to on Dec 3 -- not an arbitrary version.
+# jinja2>=3.1.6 fixes the smoke warning (base image ships 3.1.5, which
+# vLLM's chat-template warmup rejects).
 
 if [ ! -d "$EVAL_DIR" ]; then
   git clone --depth 1 "$EVAL_REPO" "$EVAL_DIR"

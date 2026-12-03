@@ -31,6 +31,17 @@ TASKS = [
     "niah_multikey_1", "niah_multikey_2", "niah_multikey_3",
     "niah_multivalue", "niah_multiquery", "vt",
 ]
+# Generation headroom (ChatGPT full-baseline review): the prompt the
+# model actually sees is input + answer_prefix, and vLLM then generates
+# up to MAX_TOKENS[family] more tokens inside max_model_len. Must hold:
+#   prompt_tokens + MAX_TOKENS[family(task)] <= max_seq_length
+# for every example, otherwise generation is silently truncated at
+# 32K/64K. Values mirror run_ruler_vllm.py MAX_TOKENS.
+MAX_TOKENS = {"niah": 128, "vt": 30}
+
+
+def family(task: str) -> str:
+    return "vt" if task == "vt" else "niah"
 
 
 def load_tokenizer(path: str):
@@ -44,10 +55,15 @@ def load_tokenizer(path: str):
 
 
 def prompt_text(entry: dict) -> str:
-    # Classic RULER test.jsonl entries carry "input" (full prompt) and
-    # "outputs" (expected answers). NeMo-Skills resaves these as
-    # "question" / "expected_answer"; accept both shapes.
-    return entry.get("input") or entry.get("question") or ""
+    # Mirror run_ruler_vllm.py prompt_text(): the model sees input +
+    # answer_prefix. Counting input only understates the prompt by the
+    # prefix and hides a headroom overflow at 32K/64K.
+    base = entry.get("input") or entry.get("question") or ""
+    return base + entry.get("answer_prefix", "")
+
+
+def has_answer_prefix(entry: dict) -> bool:
+    return bool(entry.get("answer_prefix"))
 
 
 def expected(entry: dict):
@@ -87,22 +103,43 @@ def main() -> int:
                 f"{task}: expected {args.num_samples} examples, found {len(entries)}")
             ok = False
         lengths = []
+        missing_prefix = 0
         for e in entries:
             text = prompt_text(e)
+            if not has_answer_prefix(e):
+                missing_prefix += 1
             if tok is not None:
                 lengths.append(len(tok(text)["input_ids"]))
             else:
                 lengths.append(len(text) // 4)
         lengths.sort()
+        gen_tokens = MAX_TOKENS[family(task)]
         task_report = {
             "n": len(entries),
             "length_min": lengths[0] if lengths else None,
             "length_median": int(statistics.median(lengths)) if lengths else None,
             "length_max": lengths[-1] if lengths else None,
             "length_source": "tokenizer" if tok is not None else "chars/4 estimate",
+            "length_includes": "input + answer_prefix (full prompt as sent to vLLM)",
+            "max_tokens_generation": gen_tokens,
+            "headroom_max_prompt_plus_gen": (lengths[-1] + gen_tokens) if lengths else None,
+            "headroom_limit": args.max_seq_length,
+            "missing_answer_prefix": missing_prefix,
             "target_length": args.max_seq_length,
             "examples": [],
         }
+        if missing_prefix:
+            report["problems"].append(
+                f"{task}: {missing_prefix}/{len(entries)} records missing "
+                f"answer_prefix -- the runner raises on these, so the Job would fail")
+            ok = False
+        if lengths and lengths[-1] + gen_tokens > args.max_seq_length:
+            report["problems"].append(
+                f"{task}: longest prompt {lengths[-1]} tokens + {gen_tokens} "
+                f"generation tokens = {lengths[-1] + gen_tokens} exceeds "
+                f"max_seq_length {args.max_seq_length} -- generation would be "
+                f"silently truncated")
+            ok = False
         if lengths and lengths[-1] < 5000:
             report["problems"].append(
                 f"{task}: longest prompt is {lengths[-1]} tokens, "
