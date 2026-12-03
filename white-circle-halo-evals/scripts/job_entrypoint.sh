@@ -31,7 +31,7 @@ OUT_DIR="/workspace/results/smoke-8k"
 nvidia-smi
 python3 -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
 
-pip install -q "vllm" "transformers" "huggingface_hub" "wonderwords" "html2text" "tenacity"
+pip install -q "vllm" "transformers" "huggingface_hub" "wonderwords" "html2text" "tenacity" "nltk" "datasets" "scipy" "pyyaml" "tqdm" "beautifulsoup4"
 
 if [ ! -d "$EVAL_DIR" ]; then
   git clone --depth 1 "$EVAL_REPO" "$EVAL_DIR"
@@ -49,7 +49,15 @@ else
 fi
 
 # 1. Data generation + inspection (CPU only, tokenizer download only -- no weights yet)
-python3 "$EVALS/scripts/prepare_data.py" --out-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN"
+# Prefer the pre-generated, locally validated data shipped in the repo:
+# it avoids re-running RULER prepare.py (and its NLTK punkt download) in the Job.
+if [ -d "$EVALS/data/smoke-8k/niah_single_1" ]; then
+  echo "Using pre-generated data from $EVALS/data/smoke-8k"
+  mkdir -p "$DATA_DIR"
+  cp -r "$EVALS/data/smoke-8k/." "$DATA_DIR/"
+else
+  python3 "$EVALS/scripts/prepare_data.py" --out-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN"
+fi
 python3 "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN"
 # inspect_data.py exits non-zero on problems; set -e stops the job here, before any GPU inference.
 
