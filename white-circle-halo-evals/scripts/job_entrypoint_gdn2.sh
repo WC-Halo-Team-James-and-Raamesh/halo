@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Job entrypoint (GDN-2) -- runs INSIDE an HF Job container. Do not run locally
+# (it downloads a 64.6 GB GGUF and runs a 28.3B model on an A100).
+#
+# Adapted from scripts/job_entrypoint.sh (the Qwen/Qwen3.8-27B baseline).
+# Same eval, same data, same sampling/seed/scoring -- only the MODEL
+# LOADING differs. The swapped checkpoint is a GGUF that stock vLLM
+# cannot load, so the Job first runs Raamesh's patched-vLLM bootstrap
+# (see scripts/gdn2_setup.py, adapted from his hf_jobs_vllm.py) and
+# then runs scripts/run_ruler_vllm_gdn2.py against the downloaded GGUF.
+#
+# What it does, in order:
+#   1. Prints GPU info (nvidia-smi).
+#   2. apt-get git; clones the eval scripts repo (EVAL_REPO).
+#   3. System-pip-installs the CPU-only deps (huggingface_hub,
+#      transformers, nltk, ...) for data inspection + upload probe.
+#      vLLM itself is installed LATER, inside the venv, exactly as
+#      Raamesh's smoke Job did -- do not install it here.
+#   4. Uses the pre-generated, locally validated RULER data shipped in
+#      the repo (data/baseline-<k>/), inspects it, STOPS if inspection
+#      fails (no GPU time burned on bad data).
+#   5. Upload probe (non-fatal): if HF_TOKEN cannot write to
+#      UPLOAD_REPO, continue in LOG-RECOVERY mode (scores + manifest
+#      printed to stdout, recovered from Job logs). See job_entrypoint.sh
+#      header for why in-Job uploads 401 with a surrogate token.
+#   6. GDN-2 bootstrap in a venv (--system-site-packages --without-pip,
+#      exactly as Raamesh's smoke Job): pip install vllm==0.34.0
+#      gguf==0.19.0 + FLA zip, download hf_jobs_vllm.py, run
+#      gdn2_setup.py (NVIDIA overlay patch with hash check + loader
+#      install + 64.6 GB GGUF download). Writes /workspace/gdn2_model.json.
+#   7. Runs run_ruler_vllm_gdn2.py task by task, with an upload watcher
+#      alongside it (same as the baseline entrypoint).
+#   8. Final upload (mandatory if the probe passed) or LOG-RECOVERY
+#      manifest print.
+#
+# Differences from the baseline entrypoint -- read before editing:
+#   - Image is pytorch/pytorch:2.14.0-cuda13.0-cudnn9-devel (CUDA 13.0,
+#     required by Raamesh's setup), NOT 2.6.0-cuda12.4. Set in
+#     submit_gdn2_smoke.sh, not here.
+#   - NO VLLM_USE_FLASHINFER_SAMPLER=0. The baseline needed it because
+#     CUDA 12.4's nvcc choked on FlashInfer 0.7.3's JIT. Raamesh's smoke
+#     Job (6b11f354, COMPLETED) ran on the CUDA 13.0 image WITHOUT it
+#     and succeeded -- do not re-add it without evidence.
+#   - max_num_seqs is 1 at all lengths, enforce_eager, no prefix
+#     caching, no chunked prefill (his smoke settings, via the runner).
+#   - Labels are gdn2-8k / gdn2-32k / gdn2-64k (NOT baseline-<k>), so
+#     swapped results never overwrite baseline results in the dataset
+#     repo. Data dirs are still data/baseline-<k>/ (same prompts).
+#   - TIMEOUTS: 2h (8K), 4h (32K), 6h (64K) -- fixed per length, same
+#     as the baseline. The 8K smoke is the only run authorised now;
+#     32K/64K need the 8K smoke to pass first (and 64K may not fit
+#     in KV cache -- see run_ruler_vllm_gdn2.py header).
+#
+# Env (set by submit_gdn2_smoke.sh / HF Job secrets):
+#   EVAL_REPO   - git URL of the repo containing these scripts (required)
+#   EVAL_BRANCH - default evals/utkarsh-ruler-baseline
+#   UPLOAD_REPO - HF dataset repo id, e.g. utkarshsonawane/halo-ruler-baseline
+#   HF_TOKEN    - Job secret IF supplied (optional; LOG-RECOVERY if absent/invalid)
+#   MODE        - must be "gdn2" (only mode this entrypoint supports)
+#   LENGTH      - 8192, 32768, or 65536 (required)
+set -euo pipefail
+
+UPLOAD_OK=0
+if [ -z "${HF_TOKEN:-}" ]; then
+  echo "WARNING: HF_TOKEN is not set -- uploads disabled, LOG-RECOVERY mode (scores + manifest will be printed to stdout)"
+else
+  echo "HF_TOKEN is set -- will probe upload access before GPU work"
+fi
+
+MODE="${MODE:-gdn2}"
+if [ "$MODE" != "gdn2" ]; then
+  echo "ERROR: this entrypoint only supports MODE=gdn2 (got MODE=$MODE); use job_entrypoint.sh for baseline/smoke"
+  exit 1
+fi
+LENGTH="${LENGTH:?LENGTH must be set for gdn2 mode (8192, 32768, or 65536)}"
+case "$LENGTH" in
+  8192)  LABEL="gdn2-8k";  SAMPLES=25; TIMEOUT_NOTE="2h";;
+  32768) LABEL="gdn2-32k"; SAMPLES=50; TIMEOUT_NOTE="4h";;
+  65536) LABEL="gdn2-64k"; SAMPLES=50; TIMEOUT_NOTE="6h";;
+  *) echo "ERROR: unsupported LENGTH=$LENGTH for gdn2 mode"; exit 1;;
+esac
+# SAMPLES is FIXED per length (same as the baseline): no env override.
+DATA_LABEL="baseline-8k"
+case "$LENGTH" in
+  8192)  DATA_LABEL="baseline-8k";;
+  32768) DATA_LABEL="baseline-32k";;
+  65536) DATA_LABEL="baseline-64k";;
+esac
+EVAL_DIR="/workspace/evals"
+DATA_DIR="/workspace/data/$DATA_LABEL"
+OUT_DIR="/workspace/results/$LABEL"
+GDN2_MODEL_JSON="/workspace/gdn2_model.json"
+
+nvidia-smi
+python3 -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+
+# System python deps for data inspection + upload probe only.
+# vLLM is installed later, inside the venv (step 6) -- do not install it here.
+pip install -q "transformers==5.22.2" "huggingface_hub>=2.0.0" "jinja2>=3.1.6" "wonderwords" "html2text" "tenacity" "nltk" "datasets" "scipy" "pyyaml" "tqdm" "beautifulsoup4"
+
+if [ ! -d "$EVAL_DIR" ]; then
+  git clone --depth 1 "$EVAL_REPO" "$EVAL_DIR"
+fi
+cd "$EVAL_DIR"
+EVALS="$EVAL_DIR/white-circle-halo-evals"
+[ -d "$EVALS" ] || EVALS="$EVAL_DIR"
+
+# 0. Early upload probe (non-fatal -- LOG-RECOVERY if it fails).
+if [ -n "${HF_TOKEN:-}" ]; then
+  if LABEL="$LABEL" python3 "$EVALS/scripts/verify_upload.py" --probe-dir /workspace/probe; then
+    UPLOAD_OK=1
+    echo "Upload probe passed -- uploads enabled"
+  else
+    UPLOAD_OK=0
+    echo "WARNING: upload probe FAILED -- uploads disabled, LOG-RECOVERY mode: scores + manifest will be printed to stdout and recovered from Job logs; raw prediction files will be lost with the container"
+  fi
+else
+  echo "WARNING: no HF_TOKEN -- uploads disabled, LOG-RECOVERY mode"
+fi
+
+# 1. Data + inspection (CPU only, no weights yet). Same prompts as the
+#    baseline: pre-generated data shipped in the repo.
+if [ -d "$EVALS/data/$DATA_LABEL/niah_single_1" ]; then
+  echo "Using pre-generated data from $EVALS/data/$DATA_LABEL"
+  mkdir -p "$DATA_DIR"
+  cp -r "$EVALS/data/$DATA_LABEL/." "$DATA_DIR/"
+else
+  python3 "$EVALS/scripts/prepare_data.py" --out-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH"
+fi
+python3 "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH"
+# inspect_data.py exits non-zero on problems; set -e stops the job here.
+
+# 2. GDN-2 bootstrap -- exactly Raamesh's smoke-Job commands, then
+#    gdn2_setup.py (patch + loader + GGUF download).
+#    The venv is --system-site-packages --without-pip, as in his smoke
+#    Job (6b11f354, COMPLETED): pip resolves via the system site
+#    packages, and "python -m pip install" worked there.
+python -m venv --system-site-packages --without-pip /tmp/vllm-venv
+export PATH="/tmp/vllm-venv/bin:$PATH"
+export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
+python -m pip install "vllm==0.34.0" "gguf==0.19.0"
+python -m pip install --no-deps "https://codeload.github.com/fla-org/flash-linear-attention/zip/cb596f052927829cc835413f7a825c7e742b9692"
+python -c "from urllib.request import urlretrieve; urlretrieve(\"https://huggingface.co/RaameshB/qwen38-27b-gdn2-bf16-gguf/resolve/main/hf_jobs_vllm.py\", \"/tmp/hf_jobs_vllm.py\")"
+python3 "$EVALS/scripts/gdn2_setup.py" --hf-jobs-vllm /tmp/hf_jobs_vllm.py --out "$GDN2_MODEL_JSON"
+# gdn2_setup.py prints the JSON too; extract the two paths we need.
+MODEL_DIR=$(python3 -c "import json; print(json.load(open('$GDN2_MODEL_JSON'))['model_dir'])")
+GGUF_PATH=$(python3 -c "import json; print(json.load(open('$GDN2_MODEL_JSON'))['gguf_path'])")
+echo "GDN-2 model ready: MODEL_DIR=$MODEL_DIR GGUF_PATH=$GGUF_PATH"
+[ -f "$GGUF_PATH" ] || { echo "ERROR: GGUF missing after setup: $GGUF_PATH"; exit 1; }
+
+# 3. GPU inference, with an upload watcher running alongside it.
+#    The venv python (PATH) runs the runner; the watcher uses the same
+#    python (it has huggingface_hub via the venv's system site packages
+#    + the vLLM install). Same pattern as the baseline entrypoint.
+python3 "$EVALS/scripts/run_ruler_vllm_gdn2.py" \
+  --data-dir "$DATA_DIR" --out-dir "$OUT_DIR" \
+  --model-dir "$MODEL_DIR" --gguf-path "$GGUF_PATH" \
+  --max-seq-length "$LENGTH" --num-samples "$SAMPLES" &
+RUNNER_PID=$!
+RUNNER_STATUS=0
+while kill -0 "$RUNNER_PID" 2>/dev/null; do
+  sleep 120
+  if [ "$UPLOAD_OK" = "1" ]; then
+    python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL" || echo "WARNING: intermediate upload failed"
+  fi
+done
+wait "$RUNNER_PID" || RUNNER_STATUS=$?
+
+if [ "$UPLOAD_OK" = "1" ]; then
+  python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL"
+else
+  echo "=== LOG-RECOVERY: uploads disabled, full manifest follows (save the Job logs) ==="
+  cat "$OUT_DIR/manifest.json"
+  echo "=== END MANIFEST ==="
+fi
+if [ "$RUNNER_STATUS" -ne 0 ]; then
+  echo "Runner exited with status $RUNNER_STATUS; results uploaded so far are in $UPLOAD_REPO"
+  exit "$RUNNER_STATUS"
+fi
+if [ "$UPLOAD_OK" = "1" ]; then
+  echo "DONE ($LABEL). Results uploaded to $UPLOAD_REPO:$LABEL"
+else
+  echo "DONE ($LABEL). LOG-RECOVERY mode: results are in the Job logs only, NOT in $UPLOAD_REPO"
+fi

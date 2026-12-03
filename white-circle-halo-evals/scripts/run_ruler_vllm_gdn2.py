@@ -1,0 +1,296 @@
+"""Run RULER on Raamesh's swapped GDN-2 GGUF model with patched vLLM.
+
+Adapted from run_ruler_vllm.py (the Qwen/Qwen3.8-27B baseline runner).
+Everything about the EVAL is identical to the baseline -- same RULER
+data, same prompts (input + answer_prefix, base/completion template,
+thinking OFF), same sampling (temperature 0.0, top_p 1.0, top_k -1,
+max_tokens niah 128 / vt 30, repetition_penalty 1.0, stop at EOS only),
+same seed 42, same local substring scorer (cross-checked against the
+official RULER scorer for the baseline). Only the MODEL LOADING differs,
+because the swapped checkpoint is a GGUF that stock vLLM cannot load.
+
+Model loading (from Raamesh's hf_jobs_vllm.py, smoke Job 6b11f354,
+COMPLETED Dec 3 2026 -- patched vLLM loads the GGUF and answers
+correctly; see configs/gdn2_config.json):
+  - Run scripts/gdn2_setup.py FIRST (inside the Job): it applies the
+    NVIDIA overlay patch to vLLM 0.34.0, installs the custom loader,
+    and downloads the GGUF snapshot. It writes gdn2_model.json with
+    {"model_dir": ..., "gguf_path": ...}. Pass those paths here with
+    --model-dir / --gguf-path.
+  - LLM(model=<snapshot dir>, load_format="qwen-gdn2-gguf",
+    model_loader_extra_config={"gguf_path": <gguf>}, dtype="bfloat16",
+    enforce_eager=True, distributed_executor_backend="uni",
+    max_num_seqs=1, max_model_len=<length>,
+    max_num_batched_tokens=<length>, enable_prefix_caching=False,
+    enable_chunked_prefill=False, async_scheduling=False,
+    mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="float32",
+    gpu_memory_utilization=0.9, seed=42)
+  - VLLM_ENABLE_V1_MULTIPROCESSING=0, HF_HUB_OFFLINE=1,
+    TRANSFORMERS_OFFLINE=1, TRITON_F32_DEFAULT="ieee" (his smoke
+    settings, set before vLLM is imported).
+
+Deviations from the baseline runner, all recorded in the manifest:
+  - max_num_seqs is ALWAYS 1 (baseline used 4 at 8K). At temperature 0
+    this should not change scores, but it is a deviation -- record it.
+  - enforce_eager=True, prefix caching OFF, chunked prefill OFF
+    (baseline used vLLM defaults). Again, should not change greedy
+    scores, but record it.
+  - max_num_batched_tokens = max_model_len (his smoke used 512, which
+    cannot fit an 8K prompt with chunked prefill OFF -- see the
+    ChatGPT review draft, chatgpt-gdn2-review.md, question (b)).
+  - No revision resolution via the HF API: the model is a LOCAL snapshot
+    dir, the run is offline, and --gdn2-model-rev is taken verbatim.
+    The runner FAILS if the model dir / GGUF path does not exist.
+  - gpu_memory_utilization=0.9 (baseline value). His smoke run did NOT
+    pass it, and its logs show an effective 1.0 -- see the review draft.
+
+KV-cache risk (measured, not guessed -- smoke Job 6b11f354 logs):
+  Available KV cache memory was 18.02 GiB for a 40,576-token capacity,
+  i.e. ~427 KB/token. Extrapolated: 8K needs ~3.3 GiB (fits), 32K
+  needs ~13.0 GiB (fits, tight), 64K needs ~26.0 GiB (DOES NOT FIT
+  in ~18 GiB). The 64K swapped run may fail to allocate. Run 8K
+  first, then 32K, and only attempt 64K after 32K succeeds -- and
+  treat a 64K allocation failure as a loader limit, not a model
+  quality result. The per-token figure is an extrapolation from the
+  512-token smoke allocation (it includes GDN recurrent state), so
+  the real 64K behaviour must be measured, not assumed.
+
+Usage (inside the Job, after gdn2_setup.py):
+  python3 scripts/run_ruler_vllm_gdn2.py --data-dir data/baseline-8k \\
+      --out-dir results/gdn2-8k --model-dir <snapshot dir> \\
+      --gguf-path <snapshot>/Qwen3.8-27B-GDN2-BF16.gguf \\
+      --max-seq-length 8192 --num-samples 25
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+# His smoke settings: must be set BEFORE vllm is imported.
+os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("TRITON_F32_DEFAULT", "ieee")
+
+sys.path.insert(0, str(Path(__file__).parent))
+from scoring import score_one  # noqa: E402
+
+TASKS = [
+    "niah_single_1", "niah_single_2", "niah_single_3",
+    "niah_multikey_1", "niah_multikey_2", "niah_multikey_3",
+    "niah_multivalue", "niah_multiquery", "vt",
+]
+MAX_TOKENS = {"niah": 128, "vt": 30, "cwe": 120, "fwe": 50, "qa": 32}
+
+# Pinned from Raamesh's hf_jobs_vllm.py (repo commit eacf9eb, Dec 3 2026).
+GDN2_REPO = "RaameshB/qwen38-27b-gdn2-bf16-gguf"
+GDN2_MODEL_REV = "5bf45b9c0239d6a7ad470a304f09b9abb5d3fce7"
+GDN2_CODE_REV = "26e58d9a0d35e527f47298178fb8705d1d6beaf6"
+BASE_MODEL = "Qwen/Qwen3.8-27B"
+BASE_MODEL_REV = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+
+
+def family(task: str) -> str:
+    return "vt" if task == "vt" else "niah"
+
+
+def prompt_text(entry: dict) -> str:
+    # Identical to run_ruler_vllm.py -- do not change.
+    base = entry.get("input") or entry.get("question") or ""
+    answer_prefix = entry.get("answer_prefix", "")
+    if not answer_prefix:
+        raise ValueError(f"Missing answer_prefix in entry index={entry.get('index')}")
+    return base + answer_prefix
+
+
+def expected(entry: dict):
+    return entry.get("outputs") or entry.get("expected_answer") or ""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--model-dir", required=True,
+                    help="Local snapshot dir of RaameshB/qwen38-27b-gdn2-bf16-gguf "
+                         "(from gdn2_setup.py). Contains config/tokenizer; "
+                         "weights live in the GGUF, passed via --gguf-path.")
+    ap.add_argument("--gguf-path", required=True,
+                    help="Path to Qwen3.8-27B-GDN2-BF16.gguf inside --model-dir.")
+    ap.add_argument("--gdn2-model-rev", default=GDN2_MODEL_REV,
+                    help="Snapshot revision of the GGUF repo (taken verbatim, "
+                         "no HF API resolution -- the run is offline).")
+    ap.add_argument("--gdn2-code-rev", default=GDN2_CODE_REV)
+    ap.add_argument("--max-seq-length", type=int, default=8192)
+    ap.add_argument("--num-samples", type=int, default=25)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    args = ap.parse_args()
+
+    data_dir = Path(args.data_dir)
+    out_dir = Path(args.out_dir)
+    model_dir = Path(args.model_dir)
+    gguf_path = Path(args.gguf_path)
+    # Fail loudly BEFORE importing vLLM / downloading anything.
+    if not model_dir.is_dir():
+        print(f"ERROR: model dir does not exist: {model_dir}", file=sys.stderr)
+        return 2
+    if not gguf_path.is_file():
+        print(f"ERROR: GGUF not found: {gguf_path}", file=sys.stderr)
+        return 2
+    if not (model_dir / "config.json").exists():
+        print(f"ERROR: no config.json in model dir: {model_dir}", file=sys.stderr)
+        return 2
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- manifest inputs, resolved before any GPU work ---
+    import transformers
+    import vllm
+    data_manifest = {}
+    dm_path = data_dir / "data_manifest.json"
+    if dm_path.exists():
+        data_manifest = json.loads(dm_path.read_text())
+    dataset_revision = hashlib.sha256(
+        json.dumps(data_manifest, sort_keys=True).encode()).hexdigest()[:16]
+    # MTP: read from the local snapshot config (offline -- no HF API).
+    try:
+        model_cfg = json.loads((model_dir / "config.json").read_text())
+        mtp = model_cfg.get("mtp_enabled", "not present in config")
+    except Exception as exc:  # noqa: BLE001
+        mtp = f"unknown ({exc})"
+
+    manifest: dict = {
+        "model": GDN2_REPO,
+        "revision": args.gdn2_model_rev,
+        "code_rev": args.gdn2_code_rev,
+        "base_model": BASE_MODEL,
+        "base_model_revision": BASE_MODEL_REV,
+        "precision": "bfloat16",
+        "thinking": False,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "top_k": -1,
+        "max_tokens": MAX_TOKENS,
+        "repetition_penalty": 1.0,
+        "stop": "EOS only",
+        "seed": args.seed,
+        "dataset_revision": dataset_revision,
+        "data_manifest": data_manifest,
+        "context_length": args.max_seq_length,
+        "num_samples": args.num_samples,
+        "transformers_version": transformers.__version__,
+        "vllm_version": vllm.__version__,
+        "chat_template": "none - base/completion template",
+        "mtp_enabled": mtp,
+        "load_format": "qwen-gdn2-gguf",
+        "gguf_path": str(gguf_path),
+        "vllm": {
+            "dtype": "bfloat16",
+            "max_model_len": args.max_seq_length,
+            "max_num_batched_tokens": args.max_seq_length,
+            "gpu_memory_utilization": args.gpu_memory_utilization,
+            "max_num_seqs": 1,
+            "enforce_eager": True,
+            "distributed_executor_backend": "uni",
+            "enable_prefix_caching": False,
+            "enable_chunked_prefill": False,
+            "async_scheduling": False,
+            "mamba_cache_dtype": "bfloat16",
+            "mamba_ssm_cache_dtype": "float32",
+            "v1_multiprocessing": False,
+        },
+        "deviations_from_baseline": [
+            "max_num_seqs is 1 at all lengths (baseline used 4 at 8K); "
+            "should not change greedy scores at temperature 0.",
+            "enforce_eager=True, prefix caching OFF, chunked prefill OFF "
+            "(baseline used vLLM defaults); should not change greedy scores.",
+            "max_num_batched_tokens = max_model_len (smoke used 512; "
+            "512 cannot fit an 8K prompt with chunked prefill OFF).",
+            "Model is a local GGUF snapshot, not an HF safetensors repo; "
+            "revision is taken verbatim, no HF API resolution (offline run).",
+            "gpu_memory_utilization=0.9 (baseline value); smoke run "
+            "effectively used 1.0 per its logs -- see chatgpt-gdn2-review.md.",
+        ],
+        "tasks": {},
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+    # --- load model (weights are the already-downloaded GGUF) ---
+    from vllm import LLM, SamplingParams
+    llm = LLM(model=str(model_dir),
+              load_format="qwen-gdn2-gguf",
+              model_loader_extra_config={"gguf_path": str(gguf_path)},
+              dtype="bfloat16", enforce_eager=True,
+              distributed_executor_backend="uni",
+              max_num_seqs=1, max_model_len=args.max_seq_length,
+              max_num_batched_tokens=args.max_seq_length,
+              enable_prefix_caching=False, enable_chunked_prefill=False,
+              async_scheduling=False, mamba_cache_dtype="bfloat16",
+              mamba_ssm_cache_dtype="float32",
+              gpu_memory_utilization=args.gpu_memory_utilization,
+              seed=args.seed)
+    manifest["gpu"] = "see job logs (nvidia-smi)"
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+    # --- run task by task, writing + flushing after each one ---
+    # Identical to run_ruler_vllm.py from here down.
+    for task in TASKS:
+        t0 = time.time()
+        path = data_dir / task / "test.jsonl"
+        entries = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        entries = entries[: args.num_samples]
+        prompts = [prompt_text(e) for e in entries]
+        params = SamplingParams(
+            temperature=0.0, top_p=1.0, top_k=-1,
+            max_tokens=MAX_TOKENS[family(task)],
+            repetition_penalty=1.0, seed=args.seed,
+        )
+        outputs = llm.generate(prompts, params)
+        task_dir = out_dir / task
+        task_dir.mkdir(parents=True, exist_ok=True)
+        scored = []
+        with open(task_dir / "predictions.jsonl", "w") as f:
+            for entry, out in zip(entries, outputs):
+                text = out.outputs[0].text if out.outputs else ""
+                record = {
+                    "index": entry.get("index"),
+                    "input": prompt_text(entry),
+                    "expected_answer": expected(entry),
+                    "actual_answer": text,
+                    "parsed_answer": text.strip(),
+                    "score": score_one(text, expected(entry)),
+                    "finish_reason": out.outputs[0].finish_reason if out.outputs else None,
+                    "num_tokens_generated": len(out.outputs[0].token_ids) if out.outputs else 0,
+                }
+                scored.append(record)
+                f.write(json.dumps(record) + "\n")
+                f.flush()
+        mean = sum(r["score"] for r in scored) / len(scored) if scored else None
+        result = {
+            "task": task, "context_length": args.max_seq_length,
+            "num_samples": len(scored), "mean_score": mean,
+            "seconds": round(time.time() - t0, 1),
+            "raw_prompt_saved": True,
+            "warning": ("SCORE ~0 -- stop and investigate before running longer lengths"
+                        if mean is not None and mean < 0.05 else None),
+        }
+        (task_dir / "results.json").write_text(json.dumps(result, indent=2))
+        manifest["tasks"][task] = result
+        (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        print(f"{task}: n={len(scored)} mean={mean} in {result['seconds']}s", flush=True)
+        if mean is not None and mean < 0.05:
+            print(f"WARNING: {task} scored ~0. See README pass/fail -- do not "
+                  f"proceed to longer lengths on this checkpoint.", flush=True)
+
+    print(f"\nDone. Results in {out_dir} (manifest.json updated after every task).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
