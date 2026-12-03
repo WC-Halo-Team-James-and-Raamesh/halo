@@ -18,18 +18,35 @@
 # Env (set by submit_smoke.sh / HF Job secrets):
 #   EVAL_REPO   - git URL of the repo containing these scripts (required)
 #   UPLOAD_REPO - HF dataset repo id for results, e.g. utkarshsonawane/halo-ruler-baseline
-#   HF_TOKEN    - Job secret, passed by HF Jobs --secrets. Never in chat/logs.
+#   HF_TOKEN    - Job secret IF supplied (optional; see the upload note
+#                 below -- a surrogate-passed token is NOT valid in-Job).
 #   MODE        - "smoke" (8K, 5/task) or "baseline" (LENGTH=8192/32768/65536,
 #                 SAMPLES 25 at 8K, 50 at 32K/64K; see configs/baseline_config.json)
 #   MODEL_REVISION - exact commit SHA; defaults to the pinned smoke SHA
 #                 37561816e66b5b9153b1b64c10968c18c1e6f4a0.
 set -euo pipefail
 
-# Fail fast if the Job was submitted without the upload target / token:
-# a missing UPLOAD_REPO or HF_TOKEN would otherwise only surface as a
-# failed upload after GPU time has been spent.
-: "${UPLOAD_REPO:?UPLOAD_REPO must be set}"
-: "${HF_TOKEN:?HF_TOKEN must be set}"
+# Upload availability: HF_TOKEN is OPTIONAL here. Background (Dec 3):
+# in-Job uploads have ALWAYS 401'd (smoke #5/#6, baseline 8K) because
+# hf_jobs.py --secrets passes the dynamic-credential SURROGATE as the
+# inline secret value, and the egress layer only swaps surrogates in
+# the Authorization header -- never in a JSON body. The Job therefore
+# receives the literal "hsurr:..." string, which is not a valid HF
+# token. The HF Jobs API takes secrets as inline string values only;
+# there is no stored-secret reference format. So a valid in-Job token
+# cannot be supplied from this machine. The probe below detects this:
+# if it fails, uploads are skipped and the run continues in
+# LOG-RECOVERY mode -- per-task scores + the full manifest are printed
+# to stdout and recovered from the Job logs. Raw per-task prediction
+# files are lost in that mode. Fixing uploads for real needs the user
+# (or the HF web UI, which inlines a stored secret's value) -- see
+# CONNECTOR.md.
+UPLOAD_OK=0
+if [ -z "${HF_TOKEN:-}" ]; then
+  echo "WARNING: HF_TOKEN is not set -- uploads disabled, LOG-RECOVERY mode (scores + manifest will be printed to stdout)"
+else
+  echo "HF_TOKEN is set -- will probe upload access before GPU work"
+fi
 
 MODE="${MODE:-smoke}"
 MODEL_REVISION="${MODEL_REVISION:-37561816e66b5b9153b1b64c10968c18c1e6f4a0}"
@@ -73,11 +90,21 @@ cd "$EVAL_DIR"
 # The eval scripts live in white-circle-halo-evals/ inside the repo; adjust if the repo layout differs.
 EVALS="$EVAL_DIR/white-circle-halo-evals"
 [ -d "$EVALS" ] || EVALS="$EVAL_DIR"
-# 0. Early upload probe (fix for smoke Job #6): prove HF_TOKEN can WRITE
-#    to UPLOAD_REPO before spending any GPU time. verify_upload.py uploads
-#    a probe file and lists the repo to confirm it landed; it exits
-#    non-zero on failure, and set -e stops the Job here.
-LABEL="$LABEL" python3 "$EVALS/scripts/verify_upload.py" --probe-dir /workspace/probe
+# 0. Early upload probe: prove HF_TOKEN can WRITE to UPLOAD_REPO before
+#    spending any GPU time. If the probe fails (expected while the in-Job
+#    token is the unswapped surrogate -- see header note), do NOT fail
+#    the Job: set UPLOAD_OK=0 and continue in LOG-RECOVERY mode.
+if [ -n "${HF_TOKEN:-}" ]; then
+  if LABEL="$LABEL" python3 "$EVALS/scripts/verify_upload.py" --probe-dir /workspace/probe; then
+    UPLOAD_OK=1
+    echo "Upload probe passed -- uploads enabled"
+  else
+    UPLOAD_OK=0
+    echo "WARNING: upload probe FAILED -- uploads disabled, LOG-RECOVERY mode: scores + manifest will be printed to stdout and recovered from Job logs; raw prediction files will be lost with the container"
+  fi
+else
+  echo "WARNING: no HF_TOKEN -- uploads disabled, LOG-RECOVERY mode"
+fi
 
 if [ "$MODE" = "smoke" ]; then
   MAXLEN=8192; SAMPLES=5
@@ -125,11 +152,19 @@ RUNNER_PID=$!
 RUNNER_STATUS=0
 while kill -0 "$RUNNER_PID" 2>/dev/null; do
   sleep 120
-  python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL" || echo "WARNING: intermediate upload failed"
+  if [ "$UPLOAD_OK" = "1" ]; then
+    python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL" || echo "WARNING: intermediate upload failed"
+  fi
 done
 wait "$RUNNER_PID" || RUNNER_STATUS=$?
 
-python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL"
+if [ "$UPLOAD_OK" = "1" ]; then
+  python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL"
+else
+  echo "=== LOG-RECOVERY: uploads disabled, full manifest follows (save the Job logs) ==="
+  cat "$OUT_DIR/manifest.json"
+  echo "=== END MANIFEST ==="
+fi
 if [ "$RUNNER_STATUS" -ne 0 ]; then
   echo "Runner exited with status $RUNNER_STATUS; results uploaded so far are in $UPLOAD_REPO"
   exit "$RUNNER_STATUS"

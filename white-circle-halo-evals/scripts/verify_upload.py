@@ -6,8 +6,10 @@ Exits non-zero if the upload or the listing check fails, so the Job dies
 before any model download.
 
 This is the fix for smoke Job #6, where both uploads failed 401 in-Job
-(token propagation delay after the repo-write edit) and the Job only
-failed at the end, after inference had already run.
+and the Job only failed at the end, after inference had already run.
+Root cause found Dec 3: the in-Job HF_TOKEN was the literal surrogate
+string, never the real token (see job_entrypoint.sh header note) -- NOT
+a permission-propagation delay as first believed.
 
 Usage:
   HF_TOKEN=<secret> UPLOAD_REPO=utkarshsonawane/halo-ruler-baseline \

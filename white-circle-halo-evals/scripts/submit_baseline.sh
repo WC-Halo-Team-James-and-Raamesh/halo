@@ -49,20 +49,21 @@ echo "  model rev:   $MODEL_REVISION"
 echo "  namespace:   $NAMESPACE"
 echo "This spends HF credits (a100-large, \$2.50/hr, billed per minute)."
 
-# The Job command runs job_entrypoint.sh from the cloned eval repo.
-# Job secret: upload_results.py / verify_upload.py need HF_TOKEN inside
-# the Job. hf_jobs.py --secrets resolves it from the registered
-# custom.huggingface credential via a surrogate; never put the value in
-# chat, a script, or a command argument. The token must have repo-write
-# access to UPLOAD_REPO (edited Dec 3, 2026); the entrypoint now probes
-# the upload BEFORE any GPU work, so a 401 fails the Job early.
+# NOTE (Dec 3): --secrets is NOT passed here. hf_jobs.py --secrets used to
+# send the dynamic-credential SURROGATE as the inline secret value, but
+# the egress layer only swaps surrogates in the Authorization header,
+# never in a JSON body -- the Job received the literal "hsurr:..." string
+# and every in-Job upload 401'd (smoke #5/#6, baseline 8K). The Jobs API
+# takes inline string values only; there is no stored-secret reference.
+# So no valid in-Job token can be supplied from this machine, and the
+# entrypoint runs in LOG-RECOVERY mode (probe fails fast, scores +
+# manifest are printed to stdout and recovered from Job logs).
 python3 "$HF_JOBS" run \
   --namespace "$NAMESPACE" \
   --image pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel \
   --flavor a100-large \
   --timeout "$TIMEOUT" \
   --name "halo-ruler-$LABEL" \
-  --secrets HF_TOKEN \
   -- bash -c "apt-get update -qq && apt-get install -y -qq git; \
     export EVAL_REPO='$EVAL_REPO' EVAL_BRANCH='$EVAL_BRANCH' UPLOAD_REPO='$UPLOAD_REPO' MODE='baseline' LENGTH='$LENGTH' MODEL_REVISION='$MODEL_REVISION'; \
     git clone --depth 1 --branch \"\$EVAL_BRANCH\" \"\$EVAL_REPO\" /workspace/evals && \
@@ -72,5 +73,5 @@ echo ""
 echo "Job submitted. Save the Job ID from the JSON above."
 echo "Check status with: python3 $HF_JOBS status --namespace $NAMESPACE --job-id <ID>"
 echo "Fetch logs with:   python3 $HF_JOBS logs --namespace $NAMESPACE --job-id <ID> --timeout 60"
-echo "Results land in HF dataset repo $UPLOAD_REPO under $LABEL/ as they are produced."
-echo "Verify the upload probe landed BEFORE inference finishes: it is $LABEL/upload-probe.json in the dataset repo."
+echo "Results land in HF dataset repo $UPLOAD_REPO under $LABEL/ as they are produced -- IF the upload probe passes."
+echo "If the probe fails (expected while the in-Job token cannot be supplied -- see job_entrypoint.sh), the Job runs in LOG-RECOVERY mode: scores + manifest are printed to stdout, recover them from the Job logs."
