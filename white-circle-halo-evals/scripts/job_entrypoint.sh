@@ -73,15 +73,12 @@ fi
 nvidia-smi
 python3 -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
 
-pip install -q "vllm==0.34.0" "transformers>=5.16.1,<5.23.0" "huggingface_hub>=2.0.0" "jinja2>=3.1.6" "wonderwords" "html2text" "tenacity" "nltk" "datasets" "scipy" "pyyaml" "tqdm" "beautifulsoup4"
+pip install -q "vllm==0.34.0" "transformers==5.22.2" "huggingface_hub>=2.0.0" "jinja2>=3.1.6" "wonderwords" "html2text" "tenacity" "nltk" "datasets" "scipy" "pyyaml" "tqdm" "beautifulsoup4"
 # Version pins (ChatGPT full-baseline review, commit fa055af): vllm==0.34.0
-# is the exact version that ran smoke Job #6 successfully. The smoke
-# manifest (which would have recorded the exact transformers version) was
-# lost when the Job #6 upload failed, so transformers is pinned to the
-# range vllm 0.34.0 itself requires (>=5.16.1,<5.23.0) -- the range the
-# smoke run necessarily resolved to on Dec 3 -- not an arbitrary version.
-# jinja2>=3.1.6 fixes the smoke warning (base image ships 3.1.5, which
-# vLLM's chat-template warmup rejects).
+# and transformers==5.22.2 are the EXACT versions recorded in the
+# successful 8K baseline manifest (Job 6b10fa0f, Dec 3). jinja2>=3.1.6
+# fixes the smoke warning (base image ships 3.1.5, which vLLM's
+# chat-template warmup rejects).
 
 if [ ! -d "$EVAL_DIR" ]; then
   git clone --depth 1 "$EVAL_REPO" "$EVAL_DIR"
@@ -169,4 +166,8 @@ if [ "$RUNNER_STATUS" -ne 0 ]; then
   echo "Runner exited with status $RUNNER_STATUS; results uploaded so far are in $UPLOAD_REPO"
   exit "$RUNNER_STATUS"
 fi
-echo "DONE ($LABEL). Results uploaded to $UPLOAD_REPO:$LABEL"
+if [ "$UPLOAD_OK" = "1" ]; then
+  echo "DONE ($LABEL). Results uploaded to $UPLOAD_REPO:$LABEL"
+else
+  echo "DONE ($LABEL). LOG-RECOVERY mode: results are in the Job logs only, NOT in $UPLOAD_REPO"
+fi
