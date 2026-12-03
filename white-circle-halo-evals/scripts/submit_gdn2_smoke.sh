@@ -55,16 +55,38 @@ echo "  model:       RaameshB/qwen38-27b-gdn2-bf16-gguf (GGUF, patched vLLM)"
 echo "  namespace:   $NAMESPACE"
 echo "This spends HF credits (a100-large, \$2.50/hr, billed per minute)."
 
+# Remote command payload. The EVAL_*/UPLOAD_REPO/MODE/LENGTH values are
+# expanded LOCALLY here (they are set by this script), but the git clone
+# line must reference $EVAL_BRANCH / $EVAL_REPO REMOTELY, after the
+# export line in the same remote command sets them -- so those two
+# references are written as \$EVAL_BRANCH / \$EVAL_REPO (backslash-dollar
+# survives the local double quotes and becomes a literal $ for the
+# remote shell). ChatGPT review #5 caught the hf-CLI variant of this
+# command expanding them locally (empty, since they were unset there);
+# that variant now uses a single-quoted payload instead (see
+# chatgpt-gdn2-review-2.md). Verify the references survived before
+# submitting: if they were expanded locally to empty, abort.
+CMD="apt-get update -qq && apt-get install -y -qq git; \
+export EVAL_REPO='$EVAL_REPO' EVAL_BRANCH='$EVAL_BRANCH' UPLOAD_REPO='$UPLOAD_REPO' MODE='gdn2' LENGTH='$LENGTH'; \
+git clone --depth 1 --branch \"\$EVAL_BRANCH\" \"\$EVAL_REPO\" /workspace/evals && \
+bash /workspace/evals/white-circle-halo-evals/scripts/job_entrypoint_gdn2.sh"
+case "$CMD" in
+  *'$EVAL_BRANCH'*'$EVAL_REPO'*)
+    echo "Quoting check passed: remote \$EVAL_BRANCH / \$EVAL_REPO references preserved in payload" ;;
+  *)
+    echo "ERROR: submit payload lost remote variable references (quoting bug) -- aborting before spending credits"
+    echo "Payload was: $CMD"
+    exit 1 ;;
+esac
+echo "Payload: $CMD"
+
 python3 "$HF_JOBS" run \
   --namespace "$NAMESPACE" \
   --image pytorch/pytorch:2.14.0-cuda13.0-cudnn9-devel \
   --flavor a100-large \
   --timeout "$TIMEOUT" \
   --name "halo-ruler-$LABEL" \
-  -- bash -c "apt-get update -qq && apt-get install -y -qq git; \
-    export EVAL_REPO='$EVAL_REPO' EVAL_BRANCH='$EVAL_BRANCH' UPLOAD_REPO='$UPLOAD_REPO' MODE='gdn2' LENGTH='$LENGTH'; \
-    git clone --depth 1 --branch \"\$EVAL_BRANCH\" \"\$EVAL_REPO\" /workspace/evals && \
-    bash /workspace/evals/white-circle-halo-evals/scripts/job_entrypoint_gdn2.sh"
+  -- bash -c "$CMD"
 
 echo ""
 echo "Job submitted. Save the Job ID from the JSON above."

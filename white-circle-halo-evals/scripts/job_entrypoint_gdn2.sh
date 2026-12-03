@@ -23,13 +23,19 @@
 #      UPLOAD_REPO, continue in LOG-RECOVERY mode (scores + manifest
 #      printed to stdout, recovered from Job logs). See job_entrypoint.sh
 #      header for why in-Job uploads 401 with a surrogate token.
-#   6. GDN-2 bootstrap in a venv (--system-site-packages --without-pip,
-#      exactly as Raamesh's smoke Job): pip install vllm==0.34.0
+#   6. GDN-2 bootstrap in a venv (--system-site-packages, WITH pip --
+#      ChatGPT review #5: --without-pip worked in Raamesh's smoke Job
+#      only because the system interpreter happened to expose pip;
+#      a normal venv pip is more reliable): pip install vllm==0.34.0
 #      gguf==0.19.0 + FLA zip, download hf_jobs_vllm.py, run
 #      gdn2_setup.py (NVIDIA overlay patch with hash check + loader
 #      install + 64.6 GB GGUF download). Writes /workspace/gdn2_model.json.
 #   7. Runs run_ruler_vllm_gdn2.py task by task, with an upload watcher
-#      alongside it (same as the baseline entrypoint).
+#      alongside it (same as the baseline entrypoint). The runner sets
+#      HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE ONLY inside its own process
+#      (see run_ruler_vllm_gdn2.py) -- this entrypoint NEVER exports
+#      them, and the watcher is launched with env -u so it always
+#      keeps online Hub access (ChatGPT review #5).
 #   8. Final upload (mandatory if the probe passed) or LOG-RECOVERY
 #      manifest print.
 #
@@ -59,6 +65,13 @@
 #   MODE        - must be "gdn2" (only mode this entrypoint supports)
 #   LENGTH      - 8192, 32768, or 65536 (required)
 set -euo pipefail
+
+# Offline env vars must NEVER be set in this shell: the runner sets
+# HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE only inside its own process,
+# and the upload watcher (launched below) needs online Hub access.
+# Unset them here in case the Job environment set them, and the watcher
+# is additionally launched with env -u as belt-and-braces.
+unset HF_HUB_OFFLINE TRANSFORMERS_OFFLINE || true
 
 UPLOAD_OK=0
 if [ -z "${HF_TOKEN:-}" ]; then
@@ -130,12 +143,11 @@ fi
 python3 "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH"
 # inspect_data.py exits non-zero on problems; set -e stops the job here.
 
-# 2. GDN-2 bootstrap -- exactly Raamesh's smoke-Job commands, then
+# 2. GDN-2 bootstrap -- Raamesh's smoke-Job commands, then
 #    gdn2_setup.py (patch + loader + GGUF download).
-#    The venv is --system-site-packages --without-pip, as in his smoke
-#    Job (6b11f354, COMPLETED): pip resolves via the system site
-#    packages, and "python -m pip install" worked there.
-python -m venv --system-site-packages --without-pip /tmp/vllm-venv
+#    The venv is --system-site-packages WITH pip (ChatGPT review #5:
+#    --without-pip relied on the system interpreter exposing pip).
+python -m venv --system-site-packages /tmp/vllm-venv
 export PATH="/tmp/vllm-venv/bin:$PATH"
 export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 python -m pip install "vllm==0.34.0" "gguf==0.19.0"
@@ -148,10 +160,34 @@ GGUF_PATH=$(python3 -c "import json; print(json.load(open('$GDN2_MODEL_JSON'))['
 echo "GDN-2 model ready: MODEL_DIR=$MODEL_DIR GGUF_PATH=$GGUF_PATH"
 [ -f "$GGUF_PATH" ] || { echo "ERROR: GGUF missing after setup: $GGUF_PATH"; exit 1; }
 
+# 2b. Verify the venv can actually import everything the runner needs
+# (ChatGPT review #5, question (e)): torch, transformers, vllm,
+# huggingface_hub, and the custom loader package installed by
+# gdn2_setup.py. Fail fast here, before any GPU inference time.
+# pip check catches version conflicts (e.g. transformers vs vLLM).
+/tmp/vllm-venv/bin/python - <<'PY'
+import sys
+import torch, transformers, vllm, huggingface_hub
+print("torch:", torch.__version__)
+print("transformers:", transformers.__version__)
+print("vllm:", vllm.__version__)
+print("huggingface_hub:", huggingface_hub.__version__)
+try:
+    import vllm_loader
+    print("vllm_loader: OK", getattr(vllm_loader, "__file__", ""))
+except Exception as exc:  # noqa: BLE001
+    print(f"ERROR: custom GDN-2 loader (vllm_loader) cannot be imported: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+/tmp/vllm-venv/bin/python -m pip check
+
 # 3. GPU inference, with an upload watcher running alongside it.
 #    The venv python (PATH) runs the runner; the watcher uses the same
 #    python (it has huggingface_hub via the venv's system site packages
 #    + the vLLM install). Same pattern as the baseline entrypoint.
+#    The watcher is launched with env -u HF_HUB_OFFLINE -u
+#    TRANSFORMERS_OFFLINE so it keeps online Hub access even if
+#    anything set those vars (the runner sets them only in-process).
 python3 "$EVALS/scripts/run_ruler_vllm_gdn2.py" \
   --data-dir "$DATA_DIR" --out-dir "$OUT_DIR" \
   --model-dir "$MODEL_DIR" --gguf-path "$GGUF_PATH" \
@@ -161,13 +197,13 @@ RUNNER_STATUS=0
 while kill -0 "$RUNNER_PID" 2>/dev/null; do
   sleep 120
   if [ "$UPLOAD_OK" = "1" ]; then
-    python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL" || echo "WARNING: intermediate upload failed"
+    env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL" || echo "WARNING: intermediate upload failed"
   fi
 done
 wait "$RUNNER_PID" || RUNNER_STATUS=$?
 
 if [ "$UPLOAD_OK" = "1" ]; then
-  python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL"
+  env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL"
 else
   echo "=== LOG-RECOVERY: uploads disabled, full manifest follows (save the Job logs) ==="
   cat "$OUT_DIR/manifest.json"

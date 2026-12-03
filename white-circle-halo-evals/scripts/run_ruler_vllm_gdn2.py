@@ -46,14 +46,28 @@ Deviations from the baseline runner, all recorded in the manifest:
 
 KV-cache risk (measured, not guessed -- smoke Job 6b11f354 logs):
   Available KV cache memory was 18.02 GiB for a 40,576-token capacity,
-  i.e. ~427 KB/token. Extrapolated: 8K needs ~3.3 GiB (fits), 32K
-  needs ~13.0 GiB (fits, tight), 64K needs ~26.0 GiB (DOES NOT FIT
-  in ~18 GiB). The 64K swapped run may fail to allocate. Run 8K
+  i.e. 18.02 * 1024**3 / 40576 = ~476,900 bytes/token, ~477 KB/token
+  (466 KiB/token). Extrapolated linearly: 8K needs ~3.64 GiB (fits),
+  32K needs ~14.55 GiB (fits, tight), 64K needs ~29.10 GiB (DOES NOT
+  FIT in ~18 GiB). The 64K swapped run may fail to allocate. Run 8K
   first, then 32K, and only attempt 64K after 32K succeeds -- and
   treat a 64K allocation failure as a loader limit, not a model
   quality result. The per-token figure is an extrapolation from the
-  512-token smoke allocation (it includes GDN recurrent state), so
-  the real 64K behaviour must be measured, not assumed.
+  512-token smoke allocation (it includes GDN recurrent state, which
+  may allocate per-sequence/per-block rather than per-token), so the
+  real 64K behaviour must be measured, not assumed.
+  (Corrected Dec 3 2026 per ChatGPT review #5: the earlier draft said
+  ~427 KB/token, ~3.3/13.0/26.0 GiB -- that arithmetic was wrong.)
+
+Prompt + generation headroom at 8K (measured locally, Dec 3 2026,
+from data/baseline-8k/inspection_report.json, tokenizer counts of
+input + answer_prefix as sent to vLLM): longest prompt is vt at
+8160 tokens; worst prompt + max_tokens is EXACTLY 8192 (niah_single_2,
+niah_single_3, niah_multikey_1: 8064 + 128), i.e. slack is 0 tokens.
+Equality fits max_model_len=8192 (vLLM requires prompt + max_tokens
+<= max_model_len), but there is no margin: if vLLM's tokenizer
+counts even 1 token more than the inspection tokenizer, that prompt
+would exceed the limit. Flagged explicitly, not silently assumed.
 
 Usage (inside the Job, after gdn2_setup.py):
   python3 scripts/run_ruler_vllm_gdn2.py --data-dir data/baseline-8k \\
@@ -72,10 +86,15 @@ import sys
 import time
 from pathlib import Path
 
-# His smoke settings: must be set BEFORE vllm is imported.
-os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+# His smoke settings: must be set BEFORE vllm is imported, and ONLY in
+# THIS process. These are set here (not exported by the entrypoint)
+# so the upload watcher -- a separate process -- never inherits
+# HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE and can still reach the Hub.
+# Forced assignment (not setdefault): the runner must be offline even
+# if the Job environment happened to set these differently.
+os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ.setdefault("TRITON_F32_DEFAULT", "ieee")
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -215,7 +234,15 @@ def main() -> int:
             "Model is a local GGUF snapshot, not an HF safetensors repo; "
             "revision is taken verbatim, no HF API resolution (offline run).",
             "gpu_memory_utilization=0.9 (baseline value); smoke run "
-            "effectively used 1.0 per its logs -- see chatgpt-gdn2-review.md.",
+            "effectively used 1.0 per its logs -- see chatgpt-gdn2-review.md. "
+            "KEPT at 0.9 deliberately (ChatGPT review #5): 0.9 is vLLM's "
+            "standard default and the safer value; the smoke's effective "
+            "1.0 may be a log artifact. The actual KV cache size is "
+            "logged at engine init (see engine_init in this manifest) so "
+            "the 8K run records what 0.9 really yields.",
+            "HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE are set ONLY inside this "
+            "runner process (never exported by the entrypoint), so the "
+            "upload watcher keeps online Hub access.",
         ],
         "tasks": {},
     }
@@ -236,6 +263,31 @@ def main() -> int:
               gpu_memory_utilization=args.gpu_memory_utilization,
               seed=args.seed)
     manifest["gpu"] = "see job logs (nvidia-smi)"
+    # --- log effective engine config (ChatGPT review #5) ---
+    # Mamba dtypes are the ones passed to LLM() above; the actual KV
+    # capacity is reported by vLLM itself at init ("Available KV cache
+    # memory" / "GPU KV cache size" log lines) -- record the configured
+    # values here and point at those lines, rather than guessing.
+    engine_info = {
+        "mamba_cache_dtype": "bfloat16",
+        "mamba_ssm_cache_dtype": "float32",
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "max_model_len": args.max_seq_length,
+        "kv_cache_note": "see vLLM init log lines 'Available KV cache "
+                         "memory' and 'GPU KV cache size' above for the "
+                         "actual capacity this run got",
+    }
+    try:
+        cache_cfg = llm.llm_engine.vllm_config.cache_config
+        engine_info["cache_block_size"] = getattr(cache_cfg, "block_size", None)
+        engine_info["cache_gpu_memory_utilization"] = getattr(
+            cache_cfg, "gpu_memory_utilization", None)
+    except Exception as exc:  # noqa: BLE001 - best effort, logs carry it
+        engine_info["cache_config_note"] = (
+            f"vLLM cache config not introspectable ({exc}); see vLLM "
+            "init log lines 'Available KV cache memory' / 'GPU KV cache size'")
+    print("GDN-2 ENGINE INIT:", json.dumps(engine_info), flush=True)
+    manifest["engine_init"] = engine_info
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     # --- run task by task, writing + flushing after each one ---
@@ -252,6 +304,22 @@ def main() -> int:
             repetition_penalty=1.0, seed=args.seed,
         )
         outputs = llm.generate(prompts, params)
+        # Diagnostic: first example of every task, tail only (ChatGPT
+        # review #5, question (f)). If scores come back ~0, these lines
+        # show whether the prompt, tokenizer, or generation is at fault
+        # before blaming the model.
+        if entries and outputs:
+            first = outputs[0]
+            first_text = first.outputs[0].text if first.outputs else ""
+            first_ids = getattr(first, "prompt_token_ids", None)
+            print("DIAGNOSTIC first example:", json.dumps({
+                "task": task,
+                "prompt_tail": prompts[0][-500:],
+                "prompt_tokens": len(first_ids) if first_ids is not None else None,
+                "expected": expected(entries[0]),
+                "generated": first_text,
+                "finish_reason": first.outputs[0].finish_reason if first.outputs else None,
+            }, indent=2), flush=True)
         task_dir = out_dir / task
         task_dir.mkdir(parents=True, exist_ok=True)
         scored = []
