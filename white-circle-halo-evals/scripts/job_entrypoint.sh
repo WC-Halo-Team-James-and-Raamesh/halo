@@ -61,6 +61,16 @@ fi
 python3 "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN"
 # inspect_data.py exits non-zero on problems; set -e stops the job here, before any GPU inference.
 
+# FlashInfer sampler fix (smoke Job #4, 6b10dafc2568543f63de7631):
+# vLLM v0.34.0 + FlashInfer 0.7.3 tried to JIT-compile its sampling module
+# at engine init and nvcc failed ("nvcc fatal : Unknown option
+# '--compress-mode=size'") — the CUDA 12.4 nvcc in
+# pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel does not know that option.
+# VLLM_USE_FLASHINFER_SAMPLER=0 forces vLLM's PyTorch-native sampler and
+# skips the FlashInfer sampler JIT entirely. Sampling is greedy
+# (temperature 0) here, so the native sampler is exact for this workload.
+export VLLM_USE_FLASHINFER_SAMPLER=0
+
 # 2. GPU inference, with an upload watcher running alongside it.
 #    The runner writes per-task results to disk as it goes; the watcher
 #    uploads the whole output dir every 2 minutes, so a crash in a later

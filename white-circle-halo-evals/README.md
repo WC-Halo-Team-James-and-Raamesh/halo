@@ -134,6 +134,19 @@ tokens vs the 8192 target — its "needle" haystack is UUID-dense and the
 upstream generator does not pad it to full length. Still long-context
 (~6.2K), fine for a smoke test; note it if comparing lengths across tasks.
 
+**Fix Dec 3 (smoke Job #4 failure, `6b10dafc2568543f63de7631`):**
+model loaded fine on 1× A100 80GB (Qwen/Qwen3.8-27B rev
+`37561816e66b5b9153b1b64c10968c18c1e6f4a0`, BF16, 51.01 GiB, vLLM
+v0.34.0 engine started), then vLLM crashed in engine init:
+FlashInfer 0.7.3 tried to JIT-compile its sampling module and nvcc
+failed — `nvcc fatal : Unknown option '--compress-mode=size'` — the
+CUDA 12.4 nvcc in `pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel` does
+not know that option. Fix: `scripts/job_entrypoint.sh` now sets
+`VLLM_USE_FLASHINFER_SAMPLER=0` before the runner, forcing vLLM's
+PyTorch-native sampler and skipping the FlashInfer sampler JIT.
+Sampling is greedy (temperature 0), so the native sampler is exact
+for this workload. 0/9 tasks ran, cost ~$0.31.
+
 **Fix Dec 3 (smoke Job #3 failure):** `scripts/inspect_data.py` used to
 fail the whole inspection when any task's longest prompt was < 80% of
 target, so `niah_multikey_3` (6198 < 6553) killed the Job under `set -e`
