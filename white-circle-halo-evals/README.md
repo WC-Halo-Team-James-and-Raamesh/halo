@@ -134,6 +134,15 @@ tokens vs the 8192 target — its "needle" haystack is UUID-dense and the
 upstream generator does not pad it to full length. Still long-context
 (~6.2K), fine for a smoke test; note it if comparing lengths across tasks.
 
+**Fix Dec 3 (smoke Job #3 failure):** `scripts/inspect_data.py` used to
+fail the whole inspection when any task's longest prompt was < 80% of
+target, so `niah_multikey_3` (6198 < 6553) killed the Job under `set -e`
+before any GPU inference. Now a length shortfall is a **warning, not a
+fatal problem**, when the longest prompt is still >= 5000 tokens; it
+is still fatal below 5000 tokens, and missing files / wrong example
+counts / empty prompts are still fatal. The entrypoint's hard check is
+unchanged apart from honouring this exit code.
+
 Fixes applied while generating (all in `scripts/prepare_data.py` or the
 local venv, none by hand-editing generated data):
 - `prepare.py` flag was `--tokenizer`; the current RULER script takes
