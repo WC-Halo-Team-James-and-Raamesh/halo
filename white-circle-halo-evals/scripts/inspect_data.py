@@ -108,6 +108,16 @@ def main() -> int:
                 f"{task}: longest prompt is {lengths[-1]} tokens, "
                 f"well short of target {args.max_seq_length} -- length padding may have failed")
             ok = False
+        elif lengths and lengths[-1] < args.max_seq_length * 0.7:
+            # Catches the Dec 3 bug: 32K files reused as 64K data (longest
+            # ~32.6K = 50% of 65,536). A genuine shortfall like multikey_3
+            # at 8K (longest 6198 = 76% of target) still passes as a warning.
+            report["problems"].append(
+                f"{task}: longest prompt is {lengths[-1]} tokens, "
+                f"only {lengths[-1] / args.max_seq_length:.0%} of target "
+                f"{args.max_seq_length} -- wrong-length data was probably "
+                f"reused (e.g. 32K files copied into a 64K run)")
+            ok = False
         elif lengths and lengths[-1] < args.max_seq_length * 0.8:
             report["warnings"].append(
                 f"{task}: longest prompt is {lengths[-1]} tokens, "

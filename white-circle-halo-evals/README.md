@@ -195,6 +195,43 @@ entrypoint also runs an upload watcher every 2 minutes, so results
 leave the ephemeral Job filesystem as they are produced. A crash in a
 later task cannot destroy earlier tasks.
 
+## Full baseline (overnight, Dec 3) — configs/baseline_config.json
+
+One Job per length, in order 8K -> 32K -> 64K. Only submit the next length
+after the previous Job COMPLETES and its upload is verified in the dataset
+repo. Total 1125 prompts, total budget cap $30.
+
+| Length | Samples/task | Prompts | Timeout | Max cost |
+|---|---|---|---|---|
+| 8K | 25 | 225 | 2h | $5.00 |
+| 32K | 50 | 450 | 4h | $10.00 |
+| 64K | 50 | 450 | 6h | $15.00 |
+
+- Model revision pinned: `37561816e66b5b9153b1b64c10968c18c1e6f4a0`
+  (recorded by smoke Jobs #4-#6). Same sampling as smoke: temp 0,
+  top_p 1, top_k -1, seed 42, thinking OFF, base template, answer_prefix
+  appended (ChatGPT P0 fix, smoke Job #6: overall 0.969 at n=5, 8K).
+- Data is generated locally (CPU, tokenizer only) and shipped
+  pre-generated in the branch under `data/baseline-<k>/`; the Job never
+  regenerates data. `scripts/submit_baseline.sh` submits one length:
+  `LENGTH=8192|32768|65536 bash scripts/submit_baseline.sh`.
+- `scripts/job_entrypoint.sh` MODE=baseline wires LENGTH/SAMPLES,
+  DATA_DIR/OUT_DIR per length, and runs `scripts/verify_upload.py`
+  BEFORE any GPU work: it uploads a probe file to
+  `<label>/upload-probe.json` and lists the repo to confirm it landed.
+  This is the fix for smoke Job #6, where both uploads failed 401
+  in-Job (token propagation delay after the repo-write edit) and the Job
+  only failed at the end, after inference. Results are uploaded under
+  `<label>/` in the dataset repo (`--path-in-repo`).
+- Standing rule: send ALL complex scripts/commands to ChatGPT to confirm
+  BEFORE running any Job. The baseline scripts were sent for confirmation
+  before the first baseline Job was submitted.
+- Still open (does not block the baseline run): scoring is the local
+  substring heuristic, not the official RULER scorer — cross-check
+  against `nemo_skills/dataset/ruler/ruler_score.py` before citing
+  baseline numbers as competition results. The custom
+  overwrite/interference task is still not built.
+
 ## Related
 
 - HF Jobs helper + verified test Job (`6b10c3ab219d723235d577e5`,

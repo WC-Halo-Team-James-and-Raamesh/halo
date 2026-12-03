@@ -74,7 +74,11 @@ def main() -> int:
     else:
         print(f"Reusing existing RULER checkout at {ruler_dir}")
 
-    data_dir = (work_dir / "ruler_data").resolve()
+    # Per-length work dir: the upstream generator SKIPS a task if its
+    # test.jsonl already exists in save_dir, regardless of --max_seq_length.
+    # Reusing one dir across lengths silently copied the 32K files into
+    # the 64K run (identical md5, Dec 3). Separate dirs per length.
+    data_dir = (work_dir / f"ruler_data-{args.max_seq_length}").resolve()
     for task in TASKS:
         cmd = [
             sys.executable, "prepare.py",

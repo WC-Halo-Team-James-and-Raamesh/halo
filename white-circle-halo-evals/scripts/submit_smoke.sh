@@ -57,7 +57,8 @@ python3 "$HF_JOBS" run \
   --timeout "$TIMEOUT" \
   --name halo-ruler-smoke-8k \
   --secrets HF_TOKEN \
-  -- bash -c "export EVAL_REPO='$EVAL_REPO' EVAL_BRANCH='$EVAL_BRANCH' UPLOAD_REPO='$UPLOAD_REPO' MODE='$MODE'; \
+  -- bash -c "apt-get update -qq && apt-get install -y -qq git; \
+    export EVAL_REPO='$EVAL_REPO' EVAL_BRANCH='$EVAL_BRANCH' UPLOAD_REPO='$UPLOAD_REPO' MODE='$MODE'; \
     git clone --depth 1 --branch \"\$EVAL_BRANCH\" \"\$EVAL_REPO\" /workspace/evals && \
     bash /workspace/evals/white-circle-halo-evals/scripts/job_entrypoint.sh"
 

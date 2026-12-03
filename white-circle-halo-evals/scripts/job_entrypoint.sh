@@ -19,8 +19,10 @@
 #   EVAL_REPO   - git URL of the repo containing these scripts (required)
 #   UPLOAD_REPO - HF dataset repo id for results, e.g. utkarshsonawane/halo-ruler-baseline
 #   HF_TOKEN    - Job secret, passed by HF Jobs --secrets. Never in chat/logs.
-#   MODE        - "smoke" (8K, 5/task, 1h) or "baseline" (8K/32K/64K, see README)
-#   MODEL_REVISION - exact commit SHA if known, else resolved at run time.
+#   MODE        - "smoke" (8K, 5/task) or "baseline" (LENGTH=8192/32768/65536,
+#                 SAMPLES 25 at 8K, 50 at 32K/64K; see configs/baseline_config.json)
+#   MODEL_REVISION - exact commit SHA; defaults to the pinned smoke SHA
+#                 37561816e66b5b9153b1b64c10968c18c1e6f4a0.
 set -euo pipefail
 
 # Fail fast if the Job was submitted without the upload target / token:
@@ -30,9 +32,23 @@ set -euo pipefail
 : "${HF_TOKEN:?HF_TOKEN must be set}"
 
 MODE="${MODE:-smoke}"
+MODEL_REVISION="${MODEL_REVISION:-37561816e66b5b9153b1b64c10968c18c1e6f4a0}"
 EVAL_DIR="/workspace/evals"
-DATA_DIR="/workspace/data/smoke-8k"
-OUT_DIR="/workspace/results/smoke-8k"
+if [ "$MODE" = "baseline" ]; then
+  LENGTH="${LENGTH:?LENGTH must be set for baseline mode (8192, 32768, or 65536)}"
+  case "$LENGTH" in
+    8192)  LABEL="baseline-8k";  SAMPLES="${SAMPLES:-25}";;
+    32768) LABEL="baseline-32k"; SAMPLES="${SAMPLES:-50}";;
+    65536) LABEL="baseline-64k"; SAMPLES="${SAMPLES:-50}";;
+    *) echo "ERROR: unsupported LENGTH=$LENGTH for baseline mode"; exit 1;;
+  esac
+  DATA_DIR="/workspace/data/$LABEL"
+  OUT_DIR="/workspace/results/$LABEL"
+else
+  LABEL="smoke-8k"
+  DATA_DIR="/workspace/data/smoke-8k"
+  OUT_DIR="/workspace/results/smoke-8k"
+fi
 
 nvidia-smi
 python3 -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
@@ -46,21 +62,29 @@ cd "$EVAL_DIR"
 # The eval scripts live in white-circle-halo-evals/ inside the repo; adjust if the repo layout differs.
 EVALS="$EVAL_DIR/white-circle-halo-evals"
 [ -d "$EVALS" ] || EVALS="$EVAL_DIR"
+# 0. Early upload probe (fix for smoke Job #6): prove HF_TOKEN can WRITE
+#    to UPLOAD_REPO before spending any GPU time. verify_upload.py uploads
+#    a probe file and lists the repo to confirm it landed; it exits
+#    non-zero on failure, and set -e stops the Job here.
+LABEL="$LABEL" python3 "$EVALS/scripts/verify_upload.py" --probe-dir /workspace/probe
 
 if [ "$MODE" = "smoke" ]; then
   MAXLEN=8192; SAMPLES=5
+elif [ "$MODE" = "baseline" ]; then
+  MAXLEN="$LENGTH"
+  # SAMPLES already set above from LENGTH (25 at 8K, 50 at 32K/64K)
 else
-  echo "baseline mode is not wired into this entrypoint yet -- run one length at a time with --max-seq-length"
+  echo "ERROR: unknown MODE=$MODE (expected smoke or baseline)"
   exit 1
 fi
 
 # 1. Data generation + inspection (CPU only, tokenizer download only -- no weights yet)
 # Prefer the pre-generated, locally validated data shipped in the repo:
 # it avoids re-running RULER prepare.py (and its NLTK punkt download) in the Job.
-if [ -d "$EVALS/data/smoke-8k/niah_single_1" ]; then
-  echo "Using pre-generated data from $EVALS/data/smoke-8k"
+if [ -d "$EVALS/data/$LABEL/niah_single_1" ]; then
+  echo "Using pre-generated data from $EVALS/data/$LABEL"
   mkdir -p "$DATA_DIR"
-  cp -r "$EVALS/data/smoke-8k/." "$DATA_DIR/"
+  cp -r "$EVALS/data/$LABEL/." "$DATA_DIR/"
 else
   python3 "$EVALS/scripts/prepare_data.py" --out-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN"
 fi
@@ -90,13 +114,13 @@ RUNNER_PID=$!
 RUNNER_STATUS=0
 while kill -0 "$RUNNER_PID" 2>/dev/null; do
   sleep 120
-  python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" || echo "WARNING: intermediate upload failed"
+  python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL" || echo "WARNING: intermediate upload failed"
 done
 wait "$RUNNER_PID" || RUNNER_STATUS=$?
 
-python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR"
+python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL"
 if [ "$RUNNER_STATUS" -ne 0 ]; then
   echo "Runner exited with status $RUNNER_STATUS; results uploaded so far are in $UPLOAD_REPO"
   exit "$RUNNER_STATUS"
 fi
-echo "SMOKE TEST DONE. Results uploaded to $UPLOAD_REPO"
+echo "DONE ($LABEL). Results uploaded to $UPLOAD_REPO:$LABEL"
