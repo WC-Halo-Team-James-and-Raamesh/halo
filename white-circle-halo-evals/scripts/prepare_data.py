@@ -87,6 +87,7 @@ def main() -> int:
             "--model_template_type", "base",
             "--num_samples", str(args.num_samples),
             "--max_seq_length", str(args.max_seq_length),
+            "--random_seed", str(args.seed),
         ]
         if args.prepare_args:
             cmd += args.prepare_args.split()

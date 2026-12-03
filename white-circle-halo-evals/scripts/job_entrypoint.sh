@@ -23,6 +23,12 @@
 #   MODEL_REVISION - exact commit SHA if known, else resolved at run time.
 set -euo pipefail
 
+# Fail fast if the Job was submitted without the upload target / token:
+# a missing UPLOAD_REPO or HF_TOKEN would otherwise only surface as a
+# failed upload after GPU time has been spent.
+: "${UPLOAD_REPO:?UPLOAD_REPO must be set}"
+: "${HF_TOKEN:?HF_TOKEN must be set}"
+
 MODE="${MODE:-smoke}"
 EVAL_DIR="/workspace/evals"
 DATA_DIR="/workspace/data/smoke-8k"
@@ -84,11 +90,11 @@ RUNNER_PID=$!
 RUNNER_STATUS=0
 while kill -0 "$RUNNER_PID" 2>/dev/null; do
   sleep 120
-  python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" || true
+  python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" || echo "WARNING: intermediate upload failed"
 done
 wait "$RUNNER_PID" || RUNNER_STATUS=$?
 
-python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" || true
+python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR"
 if [ "$RUNNER_STATUS" -ne 0 ]; then
   echo "Runner exited with status $RUNNER_STATUS; results uploaded so far are in $UPLOAD_REPO"
   exit "$RUNNER_STATUS"

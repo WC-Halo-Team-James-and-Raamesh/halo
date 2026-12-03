@@ -60,7 +60,11 @@ def family(task: str) -> str:
 
 
 def prompt_text(entry: dict) -> str:
-    return entry.get("input") or entry.get("question") or ""
+    base = entry.get("input") or entry.get("question") or ""
+    answer_prefix = entry.get("answer_prefix", "")
+    if not answer_prefix:
+        raise ValueError(f"Missing answer_prefix in entry index={entry.get('index')}")
+    return base + answer_prefix
 
 
 def expected(entry: dict):
