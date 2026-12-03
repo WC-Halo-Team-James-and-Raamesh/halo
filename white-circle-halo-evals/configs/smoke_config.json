@@ -1,0 +1,65 @@
+{
+  "chat_template": "none - base/completion template",
+  "context_length_smoke": 8192,
+  "context_lengths_baseline": [
+    8192,
+    32768,
+    65536
+  ],
+  "max_tokens": {
+    "cwe": 120,
+    "fwe": 50,
+    "niah": 128,
+    "qa": 32,
+    "vt": 30
+  },
+  "max_tokens_note": "Taken from NeMo-Skills nemo_skills/dataset/ruler/prepare.py TOKENS_TO_GENERATE. niah covers single/multikey/multivalue/multiquery; vt is variable_tracking.",
+  "model": "Qwen/Qwen3.8-27B",
+  "model_revision": null,
+  "mtp_enabled": null,
+  "mtp_note": "Record true/false from the model config at run time. Qwen3.8-27B config must be inspected; do not assume.",
+  "note": "No separate -Base repo exists. This repo IS the post-trained model being swapped. Set model_revision to an exact commit SHA before a run; the runner resolves and records it, and refuses to run if it cannot.",
+  "num_samples_baseline": {
+    "32768": 50,
+    "65536": 50,
+    "8192": 25
+  },
+  "num_samples_baseline_note": "Per task, per length. Expand to 100 only if the first results are reliable.",
+  "num_samples_note": "9 RULER sub-tasks x 5 = 45 prompts at 8K. The plan said 5-10 examples per task group (mk/mv/mq/vt/single = 5 groups); RULER splits single-needle into 3 sub-tasks and multikey into 3, so 5 per sub-task keeps the smoke run at 45 prompts total.",
+  "num_samples_smoke_per_task": 5,
+  "num_samples_smoke_total": 45,
+  "precision": "bfloat16",
+  "project": "White Circle Halo - Hugging Face post-training track",
+  "repetition_penalty": 1.0,
+  "ruler_branch": "rulerv1-ns",
+  "ruler_branch_commit": "e8bbff677ca2c239640dc90f93310dcf32408c93",
+  "ruler_note": "rulerv1-ns (commit above, verified 2026-12-03) contains ONLY README.md, run_example.sh and LICENSE. It is a NeMo-Skills wrapper, not a standalone evaluator. Its README points at NeMo-Skills branch chsieh/ruler-remove-prefix and its dataset definition lives in nemo_skills/dataset/ruler (prepare.py / ruler_score.py). The data generator it invokes is the classic RULER scripts/data/prepare.py (cloned from NVIDIA/RULER main inside prepare.py). This smoke script therefore uses the classic RULER data generator directly for dataset generation + inspection, and a direct vLLM runner for inference, instead of the NeMo-Skills Slurm/cluster flow, which does not fit a single-GPU HF Job. Scoring must be cross-checked against nemo_skills/dataset/ruler/ruler_score.py before the full baseline is trusted. Team sign-off needed on this harness choice.",
+  "ruler_repo": "https://github.com/NVIDIA/RULER",
+  "seed": 42,
+  "stop": "EOS token only (tokenizer eos). No extra stop strings: RULER answers are short values and an extra newline stop can truncate multi-word values.",
+  "tasks_smoke": {
+    "niah_multikey_1": "mk_niah",
+    "niah_multikey_2": "mk_niah",
+    "niah_multikey_3": "mk_niah",
+    "niah_multiquery": "mq_niah",
+    "niah_multivalue": "mv_niah",
+    "niah_single_1": "single-needle NIAH, control",
+    "niah_single_2": "single-needle NIAH, control",
+    "niah_single_3": "single-needle NIAH, control",
+    "vt": "variable_tracking"
+  },
+  "tasks_smoke_note": "Task names are the exact NeMo-Skills ruler prepare.py task ids. mk/mv/mq/vt are the short names used in the plan. The custom overwrite/interference task (erase vs preserve, Project A -> blue then green) is NOT in RULER and is not in this smoke test; it is a separate build for the full baseline.",
+  "temperature": 0.0,
+  "thinking": false,
+  "thinking_note": "Base/completion template (raw prompt, no chat template, no <think> tokens). Thinking OFF is inherent to the base template; the runner saves one raw prompt + raw output per task and the operator must inspect it to confirm no thinking tokens appear.",
+  "top_k": -1,
+  "top_k_note": "vLLM: -1 means top-k disabled. Recorded explicitly so baseline and swapped runs cannot drift.",
+  "top_p": 1.0,
+  "vllm": {
+    "enforce_eager": false,
+    "gpu_memory_utilization": 0.9,
+    "max_model_len": 8192,
+    "max_num_seqs": 1,
+    "note": "max_num_seqs=1 for the 64K run (KV is tight on 80GB). For the 8K smoke run the runner uses max_num_seqs=4 to speed the tiny run; that difference is recorded in the manifest."
+  }
+}
