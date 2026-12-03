@@ -24,6 +24,7 @@
 set -euo pipefail
 
 EVAL_REPO="${EVAL_REPO:?set EVAL_REPO to the git URL containing these scripts}"
+EVAL_BRANCH="${EVAL_BRANCH:-evals/utkarsh-ruler-baseline}"
 UPLOAD_REPO="${UPLOAD_REPO:?set UPLOAD_REPO to the HF dataset repo id for results}"
 NAMESPACE="${NAMESPACE:-utkarshsonawane}"
 TIMEOUT="${TIMEOUT:-1h}"   # smoke: 1h. Full baseline later: 6-8h.
@@ -56,8 +57,8 @@ python3 "$HF_JOBS" run \
   --timeout "$TIMEOUT" \
   --name halo-ruler-smoke-8k \
   --secrets HF_TOKEN \
-  -- bash -c "export EVAL_REPO='$EVAL_REPO' UPLOAD_REPO='$UPLOAD_REPO' MODE='$MODE'; \
-    git clone --depth 1 \"\$EVAL_REPO\" /workspace/evals && \
+  -- bash -c "export EVAL_REPO='$EVAL_REPO' EVAL_BRANCH='$EVAL_BRANCH' UPLOAD_REPO='$UPLOAD_REPO' MODE='$MODE'; \
+    git clone --depth 1 --branch \"\$EVAL_BRANCH\" \"\$EVAL_REPO\" /workspace/evals && \
     bash /workspace/evals/white-circle-halo-evals/scripts/job_entrypoint.sh"
 
 echo ""
