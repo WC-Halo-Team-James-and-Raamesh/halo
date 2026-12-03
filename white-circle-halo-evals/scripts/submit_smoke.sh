@@ -38,32 +38,24 @@ echo "This spends HF credits (a100-large, \$2.50/hr, billed per minute)."
 
 # The Job command runs job_entrypoint.sh from the cloned eval repo.
 #
-# BLOCKER -- Job secret for upload: upload_results.py needs HF_TOKEN inside
-# the Job. hf_jobs.py currently has NO --secrets option, and the exact
-# "secrets" value format in the Jobs API (huggingface_hub calls it
-# "Secret environment variables of the Job (encrypted)") is UNVERIFIED.
-# Before submitting:
-#   1. Create a secret named HF_TOKEN in HF account settings
-#      (https://huggingface.co/settings/secrets) holding a token with
-#      repo write access to UPLOAD_REPO. Never put its value in chat,
-#      a script, or a command argument.
-#   2. Extend hf_jobs.py run_job() to accept secrets and pass them in
-#      the job spec (job_spec["secrets"] = secrets, verified in
-#      huggingface_hub 2.5.0 _jobs_api.py), and extend submit_smoke.sh
-#      to pass --secrets HF_TOKEN.
-#   3. Test with a 1-minute job that only prints whether HF_TOKEN is set
-#      (never print the value) before running the smoke test.
-# Until then the upload step will fail (HF_TOKEN unset) -- but the
-# per-task result files are still written to the Job disk and the
-# runner prints each task's mean score to the Job logs, which persist
-# via the logs API. Do NOT work around this by pasting the token into
-# the job command.
+# Job secret for upload: upload_results.py needs HF_TOKEN inside the Job.
+# hf_jobs.py now supports --secrets (verified Dec 3, 2026 with a cpu-basic
+# test Job that printed HF_TOKEN_SET: True). The secret value is resolved
+# from the registered custom.huggingface credential via a surrogate and
+# is never put in chat, a script, or a command argument. The user must
+# have created a secret named HF_TOKEN in HF account settings
+# (https://huggingface.co/settings/secrets) — or, equivalently, the
+# registered credential is used as the secret value. NOTE: the registered
+# token has repo.content.read only, no repo write, so the upload may be
+# rejected unless the HF_TOKEN secret holds a token with repo write access
+# to UPLOAD_REPO.
 python3 "$HF_JOBS" run \
   --namespace "$NAMESPACE" \
   --image pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel \
   --flavor a100-large \
   --timeout "$TIMEOUT" \
   --name halo-ruler-smoke-8k \
+  --secrets HF_TOKEN \
   -- bash -c "export EVAL_REPO='$EVAL_REPO' UPLOAD_REPO='$UPLOAD_REPO' MODE='$MODE'; \
     git clone --depth 1 \"\$EVAL_REPO\" /workspace/evals && \
     bash /workspace/evals/white-circle-halo-evals/scripts/job_entrypoint.sh"
