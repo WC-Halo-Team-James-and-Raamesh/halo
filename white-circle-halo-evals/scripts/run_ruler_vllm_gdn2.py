@@ -51,8 +51,12 @@ Deviations from the baseline runner, all recorded in the manifest:
     run did not pass it either). The manifest records the requested
     value as null; vLLM 0.34.0 resolves it to 1.0 when extensible
     KV cache is enabled. The runner verifies the engine's effective
-    KV capacity at init (see verify_engine_kv) and fails before any
-    prompt if it is below max_model_len.
+    KV capacity at init (see verify_engine_kv: the gate reads the
+    group-aware cache_config.kv_cache_size_tokens, enforces it is
+    >= max_model_len, and fails closed if it is missing; the
+    num_gpu_blocks * block_size product is logged only) and fails
+    before any prompt if it is below max_model_len. It also enforces
+    enable_extensible_kv_cache when that flag is exposed.
 
 KV-cache risk (measured, not guessed -- smoke Job 6b11f354 logs):
   Available KV cache memory was 18.02 GiB for a 40,576-token capacity,
@@ -224,25 +228,62 @@ def preflight_headroom(data_dir: Path, num_samples: int,
 
 def verify_engine_kv(llm, max_seq_length: int,
                      gpu_memory_utilization_requested) -> dict:
-    """Engine-init KV diagnostics (ChatGPT review #12, Fix 2).
+    """Engine-init KV diagnostics + capacity gate (ChatGPT reviews
+    #12 Fix 2, #13).
 
     Runs AFTER LLM() is constructed, BEFORE any prompt is processed.
     Reads what vLLM 0.34.0 exposes on the live engine and verifies:
       - gpu_memory_utilization was not explicitly set (we omitted it;
         the requested value is None unless --gpu-memory-utilization
         was given explicitly),
-      - enable_extensible_kv_cache state, kv_cache_memory_bytes state
-        (both logged-only: vLLM may not expose them programmatically),
-      - a positive number of KV cache blocks,
-      - effective KV token capacity (num_gpu_blocks * block_size)
-        >= max_seq_length.
+      - enable_extensible_kv_cache is True when the flag is exposed
+        (ENFORCED, exit 2, if False -- see Gate 1 below),
+      - cache_config.kv_cache_size_tokens -- the GROUP-AWARE KV
+        capacity vLLM itself computes -- is >= max_seq_length
+        (ENFORCED, exit 2, see Gate 2 below).
 
-    ENFORCED (fail, exit 2, before any prompt): capacity below
-    max_seq_length, or a non-positive block count when readable.
-    LOGGED-ONLY: the extensible-cache flag, kv_cache_memory_bytes,
-    and the effective gpu_memory_utilization value -- recorded for
-    the manifest and the Job log, not gated on, because vLLM's
-    attribute names for them are not guaranteed stable.
+    Why kv_cache_size_tokens and not num_gpu_blocks * block_size:
+    for hybrid models (48 GDN-2 layers + 16 full-attention layers)
+    a request occupies blocks in MULTIPLE KV cache groups, so
+    num_gpu_blocks * block_size overstates the capacity a single
+    request can actually use. vLLM 0.34.0 says so in its own source
+    (vllm/config/cache.py, kv_cache_size_tokens docstring: "Uses
+    group-aware capacity since num_gpu_blocks * block_size can be
+    wrong for hybrid models where requests occupy multiple KV cache
+    groups"), and the 8K run's own log shows the group-aware number
+    is the one vLLM reports ("GPU KV cache size: 103,975 tokens").
+    kv_cache_size_tokens is set by update_kv_cache_capacity()
+    (vllm/v1/core/kv_cache_utils.py, called from
+    vllm/v1/engine/core.py during engine init) before LLM()
+    returns, so if it is still None here, KV init did not complete
+    normally and the run FAILS CLOSED (exit 2, no prompts) instead
+    of falling back to the block product. num_gpu_blocks *
+    block_size is still computed and logged as a fallback VALUE for
+    diagnosis, never as the enforced capacity.
+
+    Diagnostics correction (review #13): the effective utilization
+    is logged as cache_config.resolved_gpu_memory_utilization (the
+    resolved value -- 1.0 when extensible KV cache is enabled), NOT
+    cache_config.gpu_memory_utilization (the raw setting, None when
+    omitted, which the old code logged as if it were the effective
+    value).
+
+    ENFORCED (fail, exit 2, before any prompt):
+      Gate 0: cache_config itself not introspectable (cannot verify
+        anything about the engine's KV sizing).
+      Gate 1: enable_extensible_kv_cache exposed and False -- the
+        engine is running under a different memory-sizing strategy
+        than the reviewed one; the 0.9-cap 32K failure (Job
+        6b12e539, "No available memory for the cache blocks") is
+        what that looks like. If the flag is not exposed at all
+        (None), that is LOGGED ONLY and the run proceeds -- the
+        attribute is not guaranteed to exist on every config path.
+      Gate 2: kv_cache_size_tokens missing (None) after engine
+        init, or below max_seq_length.
+    LOGGED-ONLY: kv_cache_memory_bytes, kv_cache_max_concurrency,
+    num_gpu_blocks / block_size and their product, and the
+    resolved utilization value -- recorded for the manifest and
+    the Job log, not gated on.
     Returns the diagnostics dict; raises SystemExit(2) on failure.
     """
     info = {
@@ -253,8 +294,12 @@ def verify_engine_kv(llm, max_seq_length: int,
         "enable_extensible_kv_cache_source": "not exposed on cache_config",
         "kv_cache_memory_bytes": None,
         "kv_cache_memory_bytes_source": "not exposed on cache_config",
+        "kv_cache_size_tokens": None,
+        "kv_cache_size_tokens_source": "not exposed on cache_config",
+        "kv_cache_max_concurrency": None,
         "num_gpu_blocks": None,
         "block_size": None,
+        "block_product_fallback_tokens": None,
         "effective_kv_token_capacity": None,
         "capacity_source": None,
         "required_capacity_tokens": max_seq_length,
@@ -262,14 +307,31 @@ def verify_engine_kv(llm, max_seq_length: int,
     cache_cfg = None
     try:
         cache_cfg = llm.llm_engine.vllm_config.cache_config
-    except Exception as exc:  # noqa: BLE001 - fall back to free blocks
+    except Exception as exc:  # noqa: BLE001 - cannot verify, fail closed
         info["cache_config_note"] = (
-            f"vLLM cache config not introspectable ({exc}); trying "
-            "get_num_free_gpu_blocks()")
+            f"vLLM cache config not introspectable ({exc}); cannot "
+            "verify group-aware KV capacity -- failing closed")
+        print("GDN-2 ENGINE KV CHECK:", json.dumps(info, indent=2),
+              flush=True)
+        print("ERROR: vLLM cache config not introspectable -- cannot "
+              "verify the engine's KV capacity. Refusing to run "
+              "prompts.", file=sys.stderr)
+        raise SystemExit(2)
     if cache_cfg is not None:
         info["cache_block_size"] = getattr(cache_cfg, "block_size", None)
-        info["cache_gpu_memory_utilization"] = getattr(
-            cache_cfg, "gpu_memory_utilization", None)
+        # Diagnostics correction (review #13): resolved value, not the
+        # raw setting (which is None when omitted).
+        try:
+            info["cache_gpu_memory_utilization"] = (
+                cache_cfg.resolved_gpu_memory_utilization)
+            info["cache_gpu_memory_utilization_source"] = (
+                "cache_config.resolved_gpu_memory_utilization")
+        except Exception:  # noqa: BLE001 - fall back to the raw setting
+            info["cache_gpu_memory_utilization"] = getattr(
+                cache_cfg, "gpu_memory_utilization", None)
+            info["cache_gpu_memory_utilization_source"] = (
+                "raw gpu_memory_utilization (resolved property "
+                "unavailable)")
         ext = getattr(cache_cfg, "enable_extensible_kv_cache", None)
         if ext is not None:
             info["enable_extensible_kv_cache"] = ext
@@ -278,56 +340,66 @@ def verify_engine_kv(llm, max_seq_length: int,
         if kvm is not None:
             info["kv_cache_memory_bytes"] = kvm
             info["kv_cache_memory_bytes_source"] = "cache_config"
+        kvc = getattr(cache_cfg, "kv_cache_size_tokens", None)
+        if kvc is not None:
+            info["kv_cache_size_tokens"] = kvc
+            info["kv_cache_size_tokens_source"] = (
+                "cache_config.kv_cache_size_tokens (group-aware)")
+            info["effective_kv_token_capacity"] = kvc
+            info["capacity_source"] = (
+                "cache_config.kv_cache_size_tokens (group-aware)")
+        kvmc = getattr(cache_cfg, "kv_cache_max_concurrency", None)
+        if kvmc is not None:
+            info["kv_cache_max_concurrency"] = kvmc
         info["num_gpu_blocks"] = getattr(cache_cfg, "num_gpu_blocks", None)
         info["block_size"] = getattr(cache_cfg, "block_size", None)
-        info["capacity_source"] = "cache_config.num_gpu_blocks * block_size"
-    if info["num_gpu_blocks"] is None:
-        # Fallback: free blocks reported by the live engine. Right
-        # after construction nothing is allocated yet, so free blocks
-        # equal total blocks -- a valid capacity proxy at this point,
-        # recorded as such (not as num_gpu_blocks).
-        for getter in ("get_num_free_gpu_blocks",):
-            try:
-                free = getattr(llm, getter, None)
-                if callable(free):
-                    info["free_gpu_blocks"] = free()
-                    info["num_gpu_blocks"] = info["free_gpu_blocks"]
-                    info["capacity_source"] = (
-                        f"llm.{getter}() at init (free == total, "
-                        "nothing allocated yet)")
-                    break
-                engine_free = getattr(llm.llm_engine, getter, None)
-                if callable(engine_free):
-                    info["free_gpu_blocks"] = engine_free()
-                    info["num_gpu_blocks"] = info["free_gpu_blocks"]
-                    info["capacity_source"] = (
-                        f"llm_engine.{getter}() at init (free == total, "
-                        "nothing allocated yet)")
-                    break
-            except Exception:  # noqa: BLE001 - keep trying other sources
-                continue
-    nblocks = info["num_gpu_blocks"]
-    bsize = info["block_size"]
-    if isinstance(nblocks, int) and isinstance(bsize, int) and bsize > 0:
-        info["effective_kv_token_capacity"] = nblocks * bsize
+        # Logged-only fallback value: the block product is computed
+        # for diagnosis but NEVER used as the enforced capacity.
+        nblocks = info["num_gpu_blocks"]
+        bsize = info["block_size"]
+        if isinstance(nblocks, int) and isinstance(bsize, int) and bsize > 0:
+            info["block_product_fallback_tokens"] = nblocks * bsize
+            info["block_product_fallback_note"] = (
+                "num_gpu_blocks * block_size, LOGGED ONLY -- can "
+                "overstate capacity for hybrid models; never used "
+                "as the gate")
     print("GDN-2 ENGINE KV CHECK:", json.dumps(info, indent=2), flush=True)
+    # Gate 1: extensible KV cache must be ON when the flag is exposed.
+    if info["enable_extensible_kv_cache"] is False:
+        print("ERROR: enable_extensible_kv_cache is False -- the engine "
+              "is running under a different memory-sizing strategy than "
+              "the reviewed one (the 0.9-cap 32K failure, Job 6b12e539, "
+              "is what that looks like). Refusing to run prompts.",
+              file=sys.stderr)
+        raise SystemExit(2)
+    if info["enable_extensible_kv_cache"] is None:
+        print("WARNING: enable_extensible_kv_cache not exposed on "
+              "cache_config -- cannot confirm the memory-sizing "
+              "strategy; proceeding, with the flag state recorded "
+              "as unexposed in the manifest.", flush=True)
+    # Gate 2: group-aware capacity must be present and sufficient.
+    # Fail closed when it is missing -- do NOT fall back to the block
+    # product (see docstring).
+    cap = info["kv_cache_size_tokens"]
+    if cap is None:
+        print("ERROR: cache_config.kv_cache_size_tokens is None after "
+              "engine init -- vLLM did not report a group-aware KV "
+              "capacity (KV init did not complete normally). Failing "
+              "closed: refusing to run prompts rather than trusting "
+              "num_gpu_blocks * block_size.", file=sys.stderr)
+        raise SystemExit(2)
+    if cap < max_seq_length:
+        print(f"ERROR: group-aware KV token capacity {cap} is below "
+              f"max_model_len={max_seq_length} -- the engine cannot hold "
+              "a full-length prompt. Refusing to run prompts (no "
+              "truncation, no context change).", file=sys.stderr)
+        raise SystemExit(2)
+    nblocks = info["num_gpu_blocks"]
     if isinstance(nblocks, int) and nblocks <= 0:
         print("ERROR: vLLM reports a non-positive number of KV cache "
               f"blocks ({nblocks}) -- refusing to run prompts.",
               file=sys.stderr)
         raise SystemExit(2)
-    cap = info["effective_kv_token_capacity"]
-    if cap is not None and cap < max_seq_length:
-        print(f"ERROR: effective KV token capacity {cap} is below "
-              f"max_model_len={max_seq_length} -- the engine cannot hold "
-              "a full-length prompt. Refusing to run prompts (no "
-              "truncation, no context change).", file=sys.stderr)
-        raise SystemExit(2)
-    if cap is None:
-        print("WARNING: effective KV token capacity could not be read "
-              "from the engine -- proceeding on the vLLM init log lines "
-              "('Available KV cache memory' / 'GPU KV cache size') "
-              "instead; capacity check NOT enforced.", flush=True)
     return info
 
 
@@ -477,8 +549,8 @@ def main() -> int:
             "gpu_memory_utilization_note": (
                 "null = NOT passed to LLM() (ChatGPT review #12, Fix 2); "
                 "vLLM 0.34.0 resolves it to 1.0 when extensible KV cache "
-                "is enabled. The engine's effective value is in "
-                "engine_init.cache_gpu_memory_utilization."),
+                "is enabled. The engine's effective (resolved) value is "
+                "in engine_init.cache_gpu_memory_utilization."),
             "max_num_seqs": 1,
             "enforce_eager": True,
             "distributed_executor_backend": "uni",

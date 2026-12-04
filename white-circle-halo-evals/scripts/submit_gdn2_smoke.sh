@@ -22,7 +22,11 @@
 # Usage (8K smoke only -- 32K/64K are separate, later, after 8K passes):
 #   EVAL_REPO=https://github.com/WC-Halo-Team-James-and-Raamesh/halo.git \
 #   UPLOAD_REPO=utkarshsonawane/halo-ruler-baseline \
+#   EXPECTED_SHA=<pushed, ChatGPT-reviewed commit hash> \
 #   LENGTH=8192 bash scripts/submit_gdn2_smoke.sh
+# EXPECTED_SHA is REQUIRED (ChatGPT review #13): the Job must run
+# exactly the reviewed commit, never whatever the branch HEAD
+# happens to be at submit time.
 #
 # Timeout / cost (a100-large $2.50/hr, billed per minute):
 #   8K  25/task, 225 prompts, timeout 2h, max $5.00
@@ -48,20 +52,22 @@ esac
 
 [ -f "$HF_JOBS" ] || { echo "ERROR: hf_jobs.py not found: $HF_JOBS"; exit 1; }
 
-# SHA guard (ChatGPT review #12): the Job must run exactly the
-# reviewed commit. A hardcoded literal can never equal its own
-# commit's hash, so EXPECTED_SHA is resolved at submit time from the
-# pushed branch HEAD (git ls-remote) -- after `git push`, that IS the
-# reviewed commit -- and may be overridden (EXPECTED_SHA=<sha>) to
-# pin a specific SHA. It is printed here, embedded in the remote
-# command, and verified inside the Job immediately after cloning; a
-# mismatch stops the Job before the entrypoint (and before any GPU
-# time is spent). The Mac-side hf CLI command embeds the literal
-# reviewed SHA instead (see chatgpt-gdn2-review-10.md).
-if [ -z "${EXPECTED_SHA:-}" ]; then
-  EXPECTED_SHA="$(git ls-remote "$EVAL_REPO" "refs/heads/$EVAL_BRANCH" | cut -f1)"
-fi
-[ -n "$EXPECTED_SHA" ] || { echo "ERROR: could not resolve EXPECTED_SHA from $EVAL_REPO ($EVAL_BRANCH) -- is the branch pushed?"; exit 1; }
+# SHA guard (ChatGPT reviews #12, #13): the Job must run exactly the
+# reviewed commit. EXPECTED_SHA is REQUIRED at submit time -- the
+# submitter passes EXPECTED_SHA=<the pushed, ChatGPT-reviewed commit
+# hash>. It is deliberately NOT defaulted from git ls-remote: silently
+# resolving the branch HEAD would let an unreviewed push slip into a
+# Job, which is exactly what the guard exists to prevent. (A literal
+# hash inside this script can never work either: the script's own hash
+# changes with every commit, so a literal could never equal the commit
+# that contains it. The mandatory env pin is the mechanism that
+# achieves the same guarantee: the submitter names the reviewed commit
+# explicitly, it is printed here, embedded in the remote command, and
+# verified inside the Job immediately after cloning; a mismatch stops
+# the Job before the entrypoint and before any GPU time is spent. The
+# Mac-side hf CLI command embeds the literal reviewed SHA instead --
+# see chatgpt-gdn2-review-10.md.)
+: "${EXPECTED_SHA:?EXPECTED_SHA is required: pass EXPECTED_SHA=<pushed, ChatGPT-reviewed commit hash> -- the Job must run exactly that commit}"
 
 echo "Submitting GDN-2 RULER: length=$LENGTH label=$LABEL timeout=$TIMEOUT"
 echo "  expected SHA: $EXPECTED_SHA"
