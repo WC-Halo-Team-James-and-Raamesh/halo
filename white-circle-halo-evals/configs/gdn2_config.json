@@ -5,6 +5,10 @@
   "base_model_revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
   "chat_template": "none - base/completion template",
   "code_rev": "26e58d9a0d35e527f47298178fb8705d1d6beaf6",
+  "hf_jobs_vllm_commit": "eacf9eb",
+  "hf_jobs_vllm_commit_full": "eacf9ebbe3f53b6d2e50aacdee360e9c3a6ac3e1",
+  "hf_jobs_vllm_url": "https://huggingface.co/RaameshB/qwen38-27b-gdn2-bf16-gguf/resolve/eacf9eb/hf_jobs_vllm.py",
+  "hf_jobs_vllm_note": "Commit-pinned download (ChatGPT review #6, fix 1): resolve/eacf9eb/..., NOT resolve/main/.... Verified Dec 3 2026: HEAD on the pinned URL returns 200. gdn2_setup.py asserts the script's MODEL_REV/CODE_REV equal the pinned revisions, the entrypoint asserts gdn2_model.json's revisions too, and the runner asserts its --gdn2-model-rev/--gdn2-code-rev/--hf-jobs-vllm-commit args -- all before any inference.",
   "deviations_from_baseline": [
     "max_num_seqs is 1 at all lengths (baseline used 4 at 8K); should not change greedy scores at temperature 0.",
     "enforce_eager=True, prefix caching OFF, chunked prefill OFF (baseline used vLLM defaults).",
@@ -128,6 +132,7 @@
     ],
     "max_model_len": 8192,
     "slack_tokens": 0,
-    "flag": "EXACT FIT, slack 0 tokens: worst prompt (8064) + 128 generation = 8192 = max_model_len. Equality fits (vLLM requires prompt + max_tokens <= max_model_len), but if vLLM's tokenizer counts even 1 token more than the inspection tokenizer, that prompt would exceed the limit. Flagged explicitly, not silently assumed."
+    "flag": "EXACT FIT, slack 0 tokens: worst prompt (8064) + 128 generation = 8192 = max_model_len. Equality fits (vLLM requires prompt + max_tokens <= max_model_len), but if vLLM's tokenizer counts even 1 token more than the inspection tokenizer, that prompt would exceed the limit. Flagged explicitly, not silently assumed.",
+    "preflight": "ChatGPT review #6, fix 2: run_ruler_vllm_gdn2.py now re-measures headroom in-Job with the actual snapshot tokenizer (preflight_headroom(), before the LLM is constructed) and FAILS before inference if any prompt + generation exceeds max_model_len. The in-Job measurement is authoritative; the numbers above are the local expectation only."
   }
 }

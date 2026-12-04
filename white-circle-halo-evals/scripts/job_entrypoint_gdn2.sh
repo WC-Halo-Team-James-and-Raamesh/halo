@@ -27,9 +27,15 @@
 #      ChatGPT review #5: --without-pip worked in Raamesh's smoke Job
 #      only because the system interpreter happened to expose pip;
 #      a normal venv pip is more reliable): pip install vllm==0.34.0
-#      gguf==0.19.0 + FLA zip, download hf_jobs_vllm.py, run
+#      gguf==0.19.0 + FLA zip, download hf_jobs_vllm.py from the
+#      COMMIT-PINNED URL resolve/eacf9eb/... (ChatGPT review #6, fix 1
+#      -- NOT resolve/main/..., so main cannot move under us), run
 #      gdn2_setup.py (NVIDIA overlay patch with hash check + loader
-#      install + 64.6 GB GGUF download). Writes /workspace/gdn2_model.json.
+#      install + 64.6 GB GGUF download; it asserts the script's
+#      MODEL_REV/CODE_REV equal the pinned revisions). Writes
+#      /workspace/gdn2_model.json; this entrypoint then asserts its
+#      model_rev/code_rev match the pinned revisions too, BEFORE any
+#      inference. Both assertions must pass or the Job stops here.
 #   7. Runs run_ruler_vllm_gdn2.py task by task, with an upload watcher
 #      alongside it (same as the baseline entrypoint). The runner sets
 #      HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE ONLY inside its own process
@@ -152,13 +158,39 @@ export PATH="/tmp/vllm-venv/bin:$PATH"
 export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 python -m pip install "vllm==0.34.0" "gguf==0.19.0"
 python -m pip install --no-deps "https://codeload.github.com/fla-org/flash-linear-attention/zip/cb596f052927829cc835413f7a825c7e742b9692"
-python -c "from urllib.request import urlretrieve; urlretrieve(\"https://huggingface.co/RaameshB/qwen38-27b-gdn2-bf16-gguf/resolve/main/hf_jobs_vllm.py\", \"/tmp/hf_jobs_vllm.py\")"
+# ChatGPT review #6, fix 1: commit-pinned download of hf_jobs_vllm.py.
+# eacf9eb = the exact version reviewed (full SHA
+# eacf9ebbe3f53b6d2e50aacdee360e9c3a6ac3e1; HEAD on this URL returns
+# 200). NEVER resolve/main/... -- main is mutable and could change
+# MODEL_REV/CODE_REV under us.
+HF_JOBS_VLLM_COMMIT="eacf9eb"
+python -c "from urllib.request import urlretrieve; urlretrieve(\"https://huggingface.co/RaameshB/qwen38-27b-gdn2-bf16-gguf/resolve/eacf9eb/hf_jobs_vllm.py\", \"/tmp/hf_jobs_vllm.py\")"
 python3 "$EVALS/scripts/gdn2_setup.py" --hf-jobs-vllm /tmp/hf_jobs_vllm.py --out "$GDN2_MODEL_JSON"
 # gdn2_setup.py prints the JSON too; extract the two paths we need.
 MODEL_DIR=$(python3 -c "import json; print(json.load(open('$GDN2_MODEL_JSON'))['model_dir'])")
 GGUF_PATH=$(python3 -c "import json; print(json.load(open('$GDN2_MODEL_JSON'))['gguf_path'])")
 echo "GDN-2 model ready: MODEL_DIR=$MODEL_DIR GGUF_PATH=$GGUF_PATH"
 [ -f "$GGUF_PATH" ] || { echo "ERROR: GGUF missing after setup: $GGUF_PATH"; exit 1; }
+# ChatGPT review #6, fix 1 (second assertion, here in the entrypoint):
+# gdn2_model.json's revisions must equal the pinned ones. gdn2_setup.py
+# already asserted the script's constants; this catches a setup that
+# somehow wrote different revisions. Fail BEFORE any inference.
+python3 - "$GDN2_MODEL_JSON" <<'PY'
+import json, sys
+gj = json.load(open(sys.argv[1]))
+expected = {"model_rev": "5bf45b9c0239d6a7ad470a304f09b9abb5d3fce7",
+            "code_rev": "26e58d9a0d35e527f47298178fb8705d1d6beaf6"}
+for key, want in expected.items():
+    got = gj.get(key)
+    if got != want:
+        print(f"ERROR: gdn2_model.json {key} mismatch: expected {want}, "
+              f"got {got} -- refusing to evaluate an unreviewed checkpoint",
+              file=sys.stderr)
+        sys.exit(1)
+print(f"Revision assertion passed: model_rev={gj['model_rev']} "
+      f"code_rev={gj['code_rev']} "
+      f"hf_jobs_vllm_commit={gj.get('hf_jobs_vllm_commit')}")
+PY
 
 # 2b. Verify the venv can actually import everything the runner needs
 # (ChatGPT review #5, question (e)): torch, transformers, vllm,
@@ -191,6 +223,8 @@ PY
 python3 "$EVALS/scripts/run_ruler_vllm_gdn2.py" \
   --data-dir "$DATA_DIR" --out-dir "$OUT_DIR" \
   --model-dir "$MODEL_DIR" --gguf-path "$GGUF_PATH" \
+  --gdn2-model-json "$GDN2_MODEL_JSON" \
+  --hf-jobs-vllm-commit "$HF_JOBS_VLLM_COMMIT" \
   --max-seq-length "$LENGTH" --num-samples "$SAMPLES" &
 RUNNER_PID=$!
 RUNNER_STATUS=0

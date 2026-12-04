@@ -41,6 +41,18 @@ import sys
 import tempfile
 from pathlib import Path
 
+# Pinned revisions (ChatGPT review #6, fix 1): the setup must use EXACTLY
+# these revisions. If Raamesh's hf_jobs_vllm.py ever changes MODEL_REV /
+# CODE_REV (e.g. a new commit on main), setup FAILS loudly here, before
+# any GPU work, instead of silently evaluating a different checkpoint.
+# The entrypoint downloads hf_jobs_vllm.py from the commit-pinned URL
+# resolve/eacf9eb/... (full commit eacf9ebbe3f53b6d2e50aacdee360e9c3a6ac3e1),
+# NOT resolve/main/..., so main cannot move under us.
+EXPECTED_MODEL_REV = "5bf45b9c0239d6a7ad470a304f09b9abb5d3fce7"
+EXPECTED_CODE_REV = "26e58d9a0d35e527f47298178fb8705d1d6beaf6"
+HF_JOBS_VLLM_COMMIT = "eacf9eb"
+HF_JOBS_VLLM_COMMIT_FULL = "eacf9ebbe3f53b6d2e50aacdee360e9c3a6ac3e1"
+
 
 def load_hf_jobs_vllm(path: Path):
     """Import Raamesh's script as a module (its main() is NOT called)."""
@@ -59,6 +71,19 @@ def setup_gdn2(hf_jobs_vllm_path: Path) -> dict:
     mod = load_hf_jobs_vllm(hf_jobs_vllm_path)
     print(f"GDN-2 setup: repo={mod.REPO} model_rev={mod.MODEL_REV} "
           f"code_rev={mod.CODE_REV}", flush=True)
+    # ChatGPT review #6, fix 1: assert the downloaded script's constants
+    # are EXACTLY the pinned revisions reviewed (commit eacf9eb). A
+    # changed main must fail here, before any patch/download/GPU work.
+    if mod.MODEL_REV != EXPECTED_MODEL_REV:
+        raise RuntimeError(
+            f"hf_jobs_vllm.py MODEL_REV mismatch: expected "
+            f"{EXPECTED_MODEL_REV}, got {mod.MODEL_REV} -- refusing to "
+            f"evaluate an unreviewed checkpoint")
+    if mod.CODE_REV != EXPECTED_CODE_REV:
+        raise RuntimeError(
+            f"hf_jobs_vllm.py CODE_REV mismatch: expected "
+            f"{EXPECTED_CODE_REV}, got {mod.CODE_REV} -- refusing to "
+            f"evaluate with an unreviewed NVIDIA overlay")
 
     import torch
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
@@ -109,7 +134,9 @@ def setup_gdn2(hf_jobs_vllm_path: Path) -> dict:
     print(f"GDN-2 setup: model_dir={model} gguf={gguf_path} "
           f"({gguf_path.stat().st_size / 2**30:.1f} GiB)", flush=True)
     return {"model_dir": str(model), "gguf_path": str(gguf_path),
-            "model_rev": mod.MODEL_REV, "code_rev": mod.CODE_REV}
+            "model_rev": mod.MODEL_REV, "code_rev": mod.CODE_REV,
+            "hf_jobs_vllm_commit": HF_JOBS_VLLM_COMMIT,
+            "hf_jobs_vllm_commit_full": HF_JOBS_VLLM_COMMIT_FULL}
 
 
 def main() -> int:

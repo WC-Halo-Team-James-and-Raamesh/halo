@@ -68,6 +68,11 @@ Equality fits max_model_len=8192 (vLLM requires prompt + max_tokens
 <= max_model_len), but there is no margin: if vLLM's tokenizer
 counts even 1 token more than the inspection tokenizer, that prompt
 would exceed the limit. Flagged explicitly, not silently assumed.
+ChatGPT review #6, fix 2: the runner now RE-MEASURES this in-Job
+with the actual snapshot tokenizer (preflight_headroom(), before the
+LLM is constructed) and FAILS before inference if any prompt +
+generation exceeds max_model_len. The in-Job measurement is the
+authoritative one; the numbers above are the local expectation only.
 
 Usage (inside the Job, after gdn2_setup.py):
   python3 scripts/run_ruler_vllm_gdn2.py --data-dir data/baseline-8k \\
@@ -111,6 +116,13 @@ MAX_TOKENS = {"niah": 128, "vt": 30, "cwe": 120, "fwe": 50, "qa": 32}
 GDN2_REPO = "RaameshB/qwen38-27b-gdn2-bf16-gguf"
 GDN2_MODEL_REV = "5bf45b9c0239d6a7ad470a304f09b9abb5d3fce7"
 GDN2_CODE_REV = "26e58d9a0d35e527f47298178fb8705d1d6beaf6"
+# Commit-pinned download of hf_jobs_vllm.py (ChatGPT review #6, fix 1):
+# the entrypoint downloads resolve/eacf9eb/hf_jobs_vllm.py, NOT
+# resolve/main/..., so main cannot move under us. Full SHA:
+# eacf9ebbe3f53b6d2e50aacdee360e9c3a6ac3e1 (verified: HEAD on the
+# pinned URL returns 200).
+HF_JOBS_VLLM_COMMIT = "eacf9eb"
+HF_JOBS_VLLM_COMMIT_FULL = "eacf9ebbe3f53b6d2e50aacdee360e9c3a6ac3e1"
 BASE_MODEL = "Qwen/Qwen3.8-27B"
 BASE_MODEL_REV = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
 
@@ -132,6 +144,74 @@ def expected(entry: dict):
     return entry.get("outputs") or entry.get("expected_answer") or ""
 
 
+def load_task_entries(data_dir: Path, task: str, num_samples: int) -> list:
+    path = data_dir / task / "test.jsonl"
+    entries = [json.loads(line) for line in path.read_text().splitlines()
+               if line.strip()]
+    return entries[:num_samples]
+
+
+def preflight_headroom(data_dir: Path, num_samples: int,
+                       max_seq_length: int, tokenizer) -> dict:
+    """Authoritative headroom gate (ChatGPT review #6, fix 2).
+
+    Tokenizes EVERY prompt this run will send -- input + answer_prefix,
+    exactly as prompt_text() builds it -- with the ACTUAL snapshot
+    tokenizer from model_dir (not the default Qwen tokenizer), and
+    checks prompt tokens + task max_tokens <= max_seq_length.
+    Runs BEFORE the LLM engine is constructed, so a too-long prompt
+    fails fast with no GPU time spent. Returns the measured worst case;
+    raises SystemExit(2) on any overflow (no silent truncation, no
+    lowering of max_tokens).
+    """
+    worst = None
+    per_task = {}
+    total = 0
+    for task in TASKS:
+        entries = load_task_entries(data_dir, task, num_samples)
+        task_worst = None
+        for entry in entries:
+            prompt = prompt_text(entry)
+            # tokenizer.encode default (add_special_tokens=True) matches
+            # vLLM's prompt tokenization path for this tokenizer (Qwen
+            # adds no BOS/EOS on encode). len() is the prompt token count
+            # vLLM will see, before generation.
+            n = len(tokenizer.encode(prompt))
+            need = n + MAX_TOKENS[family(task)]
+            total += 1
+            if task_worst is None or need > task_worst["prompt_plus_gen"]:
+                task_worst = {"task": task, "index": entry.get("index"),
+                              "prompt_tokens": n, "max_tokens": MAX_TOKENS[family(task)],
+                              "prompt_plus_gen": need}
+            if worst is None or need > worst["prompt_plus_gen"]:
+                worst = dict(task_worst)
+        per_task[task] = task_worst
+    headroom = max_seq_length - worst["prompt_plus_gen"]
+    result = {
+        "tokenizer": "snapshot tokenizer from --model-dir (AutoTokenizer, local_files_only)",
+        "max_model_len": max_seq_length,
+        "num_prompts_checked": total,
+        "longest_prompt_tokens": worst["prompt_tokens"],
+        "longest_prompt_task": worst["task"],
+        "longest_prompt_index": worst["index"],
+        "worst_prompt_plus_gen": worst["prompt_plus_gen"],
+        "headroom_tokens": headroom,
+        "per_task_worst": per_task,
+    }
+    print("HEADROOM PREFLIGHT:", json.dumps(result, indent=2), flush=True)
+    if headroom < 0:
+        print(f"ERROR: headroom preflight FAILED: worst prompt "
+              f"({worst['task']} index={worst['index']}) is "
+              f"{worst['prompt_tokens']} tokens + "
+              f"{worst['max_tokens']} generation = "
+              f"{worst['prompt_plus_gen']}, which exceeds "
+              f"max_model_len={max_seq_length} by {-headroom} tokens. "
+              f"Refusing to start inference -- do NOT truncate or lower "
+              f"max_tokens silently.", file=sys.stderr)
+        raise SystemExit(2)
+    return result
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data-dir", required=True)
@@ -144,8 +224,18 @@ def main() -> int:
                     help="Path to Qwen3.8-27B-GDN2-BF16.gguf inside --model-dir.")
     ap.add_argument("--gdn2-model-rev", default=GDN2_MODEL_REV,
                     help="Snapshot revision of the GGUF repo (taken verbatim, "
-                         "no HF API resolution -- the run is offline).")
+                         "no HF API resolution -- the run is offline). "
+                         "Must equal the pinned GDN2_MODEL_REV or the run "
+                         "fails before inference (ChatGPT review #6).")
     ap.add_argument("--gdn2-code-rev", default=GDN2_CODE_REV)
+    ap.add_argument("--hf-jobs-vllm-commit", default=HF_JOBS_VLLM_COMMIT,
+                    help="Commit of Raamesh's hf_jobs_vllm.py the entrypoint "
+                         "downloaded (pinned, not main). Must equal the "
+                         "pinned HF_JOBS_VLLM_COMMIT or the run fails.")
+    ap.add_argument("--gdn2-model-json", default=None,
+                    help="Path to gdn2_model.json written by gdn2_setup.py. "
+                         "If given, its model_rev/code_rev are asserted "
+                         "equal to the pinned revisions before inference.")
     ap.add_argument("--max-seq-length", type=int, default=8192)
     ap.add_argument("--num-samples", type=int, default=25)
     ap.add_argument("--seed", type=int, default=42)
@@ -166,6 +256,38 @@ def main() -> int:
     if not (model_dir / "config.json").exists():
         print(f"ERROR: no config.json in model dir: {model_dir}", file=sys.stderr)
         return 2
+    # ChatGPT review #6, fix 1: assert the revisions are EXACTLY the
+    # pinned ones, before any GPU work. A changed main / a stale or
+    # wrong gdn2_model.json must fail here, not silently evaluate a
+    # different checkpoint.
+    if args.gdn2_model_rev != GDN2_MODEL_REV:
+        print(f"ERROR: --gdn2-model-rev mismatch: expected "
+              f"{GDN2_MODEL_REV}, got {args.gdn2_model_rev}", file=sys.stderr)
+        return 2
+    if args.gdn2_code_rev != GDN2_CODE_REV:
+        print(f"ERROR: --gdn2-code-rev mismatch: expected "
+              f"{GDN2_CODE_REV}, got {args.gdn2_code_rev}", file=sys.stderr)
+        return 2
+    if args.hf_jobs_vllm_commit != HF_JOBS_VLLM_COMMIT:
+        print(f"ERROR: --hf-jobs-vllm-commit mismatch: expected "
+              f"{HF_JOBS_VLLM_COMMIT}, got {args.hf_jobs_vllm_commit}",
+              file=sys.stderr)
+        return 2
+    if args.gdn2_model_json:
+        try:
+            gj = json.loads(Path(args.gdn2_model_json).read_text())
+        except Exception as exc:  # noqa: BLE001
+            print(f"ERROR: cannot read --gdn2-model-json "
+                  f"{args.gdn2_model_json}: {exc}", file=sys.stderr)
+            return 2
+        for key, expected_rev in (("model_rev", GDN2_MODEL_REV),
+                                  ("code_rev", GDN2_CODE_REV)):
+            if gj.get(key) != expected_rev:
+                print(f"ERROR: gdn2_model.json {key} mismatch: expected "
+                      f"{expected_rev}, got {gj.get(key)} -- the setup "
+                      f"downloaded a different checkpoint than reviewed",
+                      file=sys.stderr)
+                return 2
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # --- manifest inputs, resolved before any GPU work ---
@@ -188,6 +310,11 @@ def main() -> int:
         "model": GDN2_REPO,
         "revision": args.gdn2_model_rev,
         "code_rev": args.gdn2_code_rev,
+        "hf_jobs_vllm_commit": args.hf_jobs_vllm_commit,
+        "hf_jobs_vllm_commit_full": HF_JOBS_VLLM_COMMIT_FULL,
+        "hf_jobs_vllm_url": ("https://huggingface.co/RaameshB/"
+                             "qwen38-27b-gdn2-bf16-gguf/resolve/"
+                             f"{HF_JOBS_VLLM_COMMIT}/hf_jobs_vllm.py"),
         "base_model": BASE_MODEL,
         "base_model_revision": BASE_MODEL_REV,
         "precision": "bfloat16",
@@ -246,6 +373,23 @@ def main() -> int:
         ],
         "tasks": {},
     }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+    # --- headroom preflight (ChatGPT review #6, fix 2) ---
+    # Tokenize every prompt with the ACTUAL snapshot tokenizer, BEFORE
+    # the LLM engine is constructed. Fails (exit 2) if any prompt +
+    # generation exceeds max_model_len. This is the authoritative gate:
+    # inspect_data.py in the entrypoint is only a data sanity check.
+    from transformers import AutoTokenizer
+    try:
+        snapshot_tokenizer = AutoTokenizer.from_pretrained(
+            str(model_dir), local_files_only=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: cannot load snapshot tokenizer from {model_dir}: "
+              f"{exc}", file=sys.stderr)
+        return 2
+    manifest["preflight_headroom"] = preflight_headroom(
+        data_dir, args.num_samples, args.max_seq_length, snapshot_tokenizer)
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     # --- load model (weights are the already-downloaded GGUF) ---
