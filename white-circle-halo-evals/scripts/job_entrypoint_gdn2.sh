@@ -231,6 +231,16 @@ PY
 # huggingface_hub, and the custom loader package installed by
 # gdn2_setup.py. Fail fast here, before any GPU inference time.
 # pip check catches version conflicts (e.g. transformers vs vLLM).
+# Loader module name (ChatGPT review #8 fix): the installed package
+# is qwen-gdn2-gguf-vllm 0.1.0, whose importable package is
+# vllm_gguf_gdn2 (code/pyproject.toml: packages=["vllm_gguf_gdn2"],
+# entry point qwen_gdn2_gguf =
+# "vllm_gguf_gdn2.vllm_loader:register"). There is NO top-level
+# module named vllm_loader -- the earlier check imported that name
+# and failed on Job 6b120893 even though the loader was installed
+# correctly. Import the real module and verify vLLM can discover it
+# through its vllm.general_plugins entry point, which is how LLM()
+# finds the qwen-gdn2-gguf load format.
 /tmp/vllm-venv/bin/python - <<'PY'
 import sys
 import torch, transformers, vllm, huggingface_hub
@@ -239,10 +249,17 @@ print("transformers:", transformers.__version__)
 print("vllm:", vllm.__version__)
 print("huggingface_hub:", huggingface_hub.__version__)
 try:
-    import vllm_loader
-    print("vllm_loader: OK", getattr(vllm_loader, "__file__", ""))
+    from vllm_gguf_gdn2 import vllm_loader
+    print("vllm_gguf_gdn2.vllm_loader: OK", getattr(vllm_loader, "__file__", ""))
+    assert callable(getattr(vllm_loader, "register", None)), "vllm_loader.register is not callable"
+    from importlib.metadata import entry_points
+    eps = entry_points(group="vllm.general_plugins")
+    names = [ep.name for ep in eps]
+    print("vllm.general_plugins entry points:", names)
+    assert "qwen_gdn2_gguf" in names, "qwen_gdn2_gguf entry point not registered with vLLM"
+    print("GDN-2 loader plugin: OK (qwen-gdn2-gguf registered)")
 except Exception as exc:  # noqa: BLE001
-    print(f"ERROR: custom GDN-2 loader (vllm_loader) cannot be imported: {exc}", file=sys.stderr)
+    print(f"ERROR: custom GDN-2 loader (vllm_gguf_gdn2.vllm_loader) cannot be imported/registered: {exc}", file=sys.stderr)
     sys.exit(1)
 PY
 /tmp/vllm-venv/bin/python -m pip check
