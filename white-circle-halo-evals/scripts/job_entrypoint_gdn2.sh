@@ -12,10 +12,13 @@
 # What it does, in order:
 #   1. Prints GPU info (nvidia-smi).
 #   2. apt-get git; clones the eval scripts repo (EVAL_REPO).
-#   3. System-pip-installs the CPU-only deps (huggingface_hub,
-#      transformers, nltk, ...) for data inspection + upload probe.
-#      vLLM itself is installed LATER, inside the venv, exactly as
-#      Raamesh's smoke Job did -- do not install it here.
+#   3. Creates a CPU-only venv (/tmp/cpu-venv, WITH pip) and installs
+#      the CPU deps (huggingface_hub, transformers, nltk, ...) there,
+#      for data inspection + upload probe. The system python on this
+#      image enforces PEP 668 -- a bare system `pip install` fails
+#      (ChatGPT review #7 Job 6b1204df died in 17s on exactly that).
+#      vLLM itself is installed LATER, inside /tmp/vllm-venv, exactly
+#      as Raamesh's smoke Job did -- do not install it here.
 #   4. Uses the pre-generated, locally validated RULER data shipped in
 #      the repo (data/baseline-<k>/), inspects it, STOPS if inspection
 #      fails (no GPU time burned on bad data).
@@ -113,9 +116,30 @@ GDN2_MODEL_JSON="/workspace/gdn2_model.json"
 nvidia-smi
 python3 -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
 
-# System python deps for data inspection + upload probe only.
-# vLLM is installed later, inside the venv (step 6) -- do not install it here.
-pip install -q "transformers==5.22.2" "huggingface_hub>=2.0.0" "jinja2>=3.1.6" "wonderwords" "html2text" "tenacity" "nltk" "datasets" "scipy" "pyyaml" "tqdm" "beautifulsoup4"
+# CPU-only deps for data inspection + upload probe, in their own venv.
+# ChatGPT review #7 / Job 6b1204df (FAILED in 17s, ~$0.01, before any
+# eval ran): the old bare system `pip install` line here is blocked on
+# this image -- PEP 668, externally-managed-environment (Python 3.12,
+# pytorch/pytorch:2.14.0-cuda13.0-cudnn9-devel). The CUDA 12.4 baseline
+# image did not enforce PEP 668, and Raamesh's smoke Job never did a
+# system pip install (straight to venv). Fix: install the SAME
+# packages into /tmp/cpu-venv (WITH pip) and use its python for
+# inspect_data.py, prepare_data.py (fallback), verify_upload.py, and
+# the upload watcher. Do NOT use --break-system-packages (overrides
+# the OS guard on system Python).
+# Fallback: if `python -m venv` WITH pip fails here (ensurepip not
+# available in the image -- unproven either way; Raamesh's smoke Job
+# used --without-pip), retry --without-pip with --system-site-packages,
+# which exposes the system pip exactly as his smoke Job relied on.
+# vLLM is installed later, inside /tmp/vllm-venv (step 6) -- do not
+# install it here.
+CPU_PY="/tmp/cpu-venv/bin/python"
+if ! python3 -m venv --system-site-packages /tmp/cpu-venv 2>/dev/null; then
+  echo "WARNING: venv WITH pip failed (ensurepip missing?) -- retrying --without-pip, system pip via --system-site-packages (as in Raamesh's smoke Job)"
+  rm -rf /tmp/cpu-venv
+  python3 -m venv --system-site-packages --without-pip /tmp/cpu-venv
+fi
+"$CPU_PY" -m pip install -q "transformers==5.22.2" "huggingface_hub>=2.0.0" "jinja2>=3.1.6" "wonderwords" "html2text" "tenacity" "nltk" "datasets" "scipy" "pyyaml" "tqdm" "beautifulsoup4"
 
 if [ ! -d "$EVAL_DIR" ]; then
   git clone --depth 1 "$EVAL_REPO" "$EVAL_DIR"
@@ -126,7 +150,7 @@ EVALS="$EVAL_DIR/white-circle-halo-evals"
 
 # 0. Early upload probe (non-fatal -- LOG-RECOVERY if it fails).
 if [ -n "${HF_TOKEN:-}" ]; then
-  if LABEL="$LABEL" python3 "$EVALS/scripts/verify_upload.py" --probe-dir /workspace/probe; then
+  if LABEL="$LABEL" "$CPU_PY" "$EVALS/scripts/verify_upload.py" --probe-dir /workspace/probe; then
     UPLOAD_OK=1
     echo "Upload probe passed -- uploads enabled"
   else
@@ -144,16 +168,26 @@ if [ -d "$EVALS/data/$DATA_LABEL/niah_single_1" ]; then
   mkdir -p "$DATA_DIR"
   cp -r "$EVALS/data/$DATA_LABEL/." "$DATA_DIR/"
 else
-  python3 "$EVALS/scripts/prepare_data.py" --out-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH"
+  "$CPU_PY" "$EVALS/scripts/prepare_data.py" --out-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH"
 fi
-python3 "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH"
+"$CPU_PY" "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH"
 # inspect_data.py exits non-zero on problems; set -e stops the job here.
 
 # 2. GDN-2 bootstrap -- Raamesh's smoke-Job commands, then
 #    gdn2_setup.py (patch + loader + GGUF download).
 #    The venv is --system-site-packages WITH pip (ChatGPT review #5:
 #    --without-pip relied on the system interpreter exposing pip).
-python -m venv --system-site-packages /tmp/vllm-venv
+#    Same ensurepip fallback as the CPU venv above: if WITH-pip
+#    creation fails, retry --without-pip (system pip via
+#    --system-site-packages). This guards step 6 against the same
+#    unproven-ensurepip risk that killed Job 6b1204df at step 3.
+#    (Secondary hardening added with the PEP 668 fix -- flagging it
+#    explicitly for ChatGPT review #8, not slipping it in silently.)
+if ! python3 -m venv --system-site-packages /tmp/vllm-venv 2>/dev/null; then
+  echo "WARNING: vllm venv WITH pip failed (ensurepip missing?) -- retrying --without-pip, system pip via --system-site-packages"
+  rm -rf /tmp/vllm-venv
+  python3 -m venv --system-site-packages --without-pip /tmp/vllm-venv
+fi
 export PATH="/tmp/vllm-venv/bin:$PATH"
 export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 python -m pip install "vllm==0.34.0" "gguf==0.19.0"
@@ -214,12 +248,13 @@ PY
 /tmp/vllm-venv/bin/python -m pip check
 
 # 3. GPU inference, with an upload watcher running alongside it.
-#    The venv python (PATH) runs the runner; the watcher uses the same
-#    python (it has huggingface_hub via the venv's system site packages
-#    + the vLLM install). Same pattern as the baseline entrypoint.
-#    The watcher is launched with env -u HF_HUB_OFFLINE -u
-#    TRANSFORMERS_OFFLINE so it keeps online Hub access even if
-#    anything set those vars (the runner sets them only in-process).
+#    The venv python (PATH) runs the runner; the watcher uses the
+#    CPU venv python explicitly ("$CPU_PY" -- it has huggingface_hub
+#    from step 3, and is independent of the vLLM venv). Same pattern
+#    as the baseline entrypoint. The watcher is launched with
+#    env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE so it keeps online
+#    Hub access even if anything set those vars (the runner sets them
+#    only in-process).
 python3 "$EVALS/scripts/run_ruler_vllm_gdn2.py" \
   --data-dir "$DATA_DIR" --out-dir "$OUT_DIR" \
   --model-dir "$MODEL_DIR" --gguf-path "$GGUF_PATH" \
@@ -231,13 +266,13 @@ RUNNER_STATUS=0
 while kill -0 "$RUNNER_PID" 2>/dev/null; do
   sleep 120
   if [ "$UPLOAD_OK" = "1" ]; then
-    env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL" || echo "WARNING: intermediate upload failed"
+    env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE "$CPU_PY" "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL" || echo "WARNING: intermediate upload failed"
   fi
 done
 wait "$RUNNER_PID" || RUNNER_STATUS=$?
 
 if [ "$UPLOAD_OK" = "1" ]; then
-  env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE python3 "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL"
+  env -u HF_HUB_OFFLINE -u TRANSFORMERS_OFFLINE "$CPU_PY" "$EVALS/scripts/upload_results.py" --repo "$UPLOAD_REPO" --local-dir "$OUT_DIR" --path-in-repo "$LABEL"
 else
   echo "=== LOG-RECOVERY: uploads disabled, full manifest follows (save the Job logs) ==="
   cat "$OUT_DIR/manifest.json"
