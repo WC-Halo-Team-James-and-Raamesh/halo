@@ -231,6 +231,14 @@ PY
 # huggingface_hub, and the custom loader package installed by
 # gdn2_setup.py. Fail fast here, before any GPU inference time.
 # pip check catches version conflicts (e.g. transformers vs vLLM).
+# It is diagnostic ONLY, not a gate: pip check exits 1 on ANY
+# conflict, and the CUDA 13.0 image's own dependency graph already
+# contains one (spin 0.18 requires click<8.4, but vLLM's install
+# pulls click 8.5.1 -- see Job 6b121170, which died here in 243s
+# even though every import and the loader check had passed).
+# That conflict is pre-existing and harmless for inference, so a
+# failing pip check must warn and continue, never kill the run
+# under set -e. Do NOT pin/downgrade click or spin to silence it.
 # Loader module name (ChatGPT review #8 fix): the installed package
 # is qwen-gdn2-gguf-vllm 0.1.0, whose importable package is
 # vllm_gguf_gdn2 (code/pyproject.toml: packages=["vllm_gguf_gdn2"],
@@ -262,7 +270,7 @@ except Exception as exc:  # noqa: BLE001
     print(f"ERROR: custom GDN-2 loader (vllm_gguf_gdn2.vllm_loader) cannot be imported/registered: {exc}", file=sys.stderr)
     sys.exit(1)
 PY
-/tmp/vllm-venv/bin/python -m pip check
+/tmp/vllm-venv/bin/python -m pip check || echo "WARNING: pip check found dependency conflicts (diagnostic only, continuing -- see comment above)"
 
 # 3. GPU inference, with an upload watcher running alongside it.
 #    The venv python (PATH) runs the runner; the watcher uses the
