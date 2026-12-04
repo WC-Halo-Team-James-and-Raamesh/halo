@@ -1,13 +1,15 @@
 """Run RULER on Raamesh's swapped GDN-2 GGUF model with patched vLLM.
 
 Adapted from run_ruler_vllm.py (the Qwen/Qwen3.8-27B baseline runner).
-Everything about the EVAL is identical to the baseline -- same RULER
+The EVAL inputs are identical to the baseline -- same RULER
 data, same prompts (input + answer_prefix, base/completion template,
 thinking OFF), same sampling (temperature 0.0, top_p 1.0, top_k -1,
 max_tokens niah 128 / vt 30, repetition_penalty 1.0, stop at EOS only),
 same seed 42, same local substring scorer (cross-checked against the
 official RULER scorer for the baseline). Only the MODEL LOADING differs,
-because the swapped checkpoint is a GGUF that stock vLLM cannot load.
+because the swapped checkpoint is a GGUF that stock vLLM cannot load,
+and the KV-cache SIZING MODE differs (fixed 4 GiB, review #15 -- see
+below); the prefill config, prompts, sampling and data are unchanged.
 
 Model loading (from Raamesh's hf_jobs_vllm.py, smoke Job 6b11f354,
 COMPLETED Dec 3 2026 -- patched vLLM loads the GGUF and answers
@@ -29,7 +31,17 @@ correctly; see configs/gdn2_config.json):
     (ChatGPT review #12, Fix 2): the 0.9 cap was starving the KV
     cache at 32K. vLLM's own default applies; the requested value is
     recorded as null in the manifest. --gpu-memory-utilization exists
-    only as an explicit override (default None = omit).
+    only as an explicit override (default None = omit). It has NO
+    effect when kv_cache_memory_bytes is set (vLLM ignores it).
+  - kv_cache_memory_bytes=4294967296 (4 GiB fixed, ChatGPT review
+    #15): classic KV sizing. Setting it disables the extensible KV
+    cache (vLLM 0.34.0: "enabled on CUDA ... unless
+    kv_cache_memory_bytes is set"). Sized against the MEASURED warmup
+    transient (13.5 GiB reservation growth at 32K), NOT vLLM's static
+    14.91 GiB suggestion -- that value would OOM at the first prefill
+    (59.76 + 14.91 + 10.08 > 78.73 GiB free). 4 GiB was chosen over
+    5 GiB for ~1 GiB more margin (reserved total 77.26 vs 78.26 GiB).
+    The gate still enforces kv_cache_size_tokens >= max_model_len.
   - VLLM_ENABLE_V1_MULTIPROCESSING=0, HF_HUB_OFFLINE=1,
     TRANSFORMERS_OFFLINE=1, TRITON_F32_DEFAULT="ieee" (his smoke
     settings, set before vLLM is imported).
@@ -49,14 +61,26 @@ Deviations from the baseline runner, all recorded in the manifest:
   - gpu_memory_utilization is NOT passed to LLM() (ChatGPT review
     #12, Fix 2 -- the 0.9 cap starved the KV cache at 32K; his smoke
     run did not pass it either). The manifest records the requested
-    value as null; vLLM 0.34.0 resolves it to 1.0 when extensible
-    KV cache is enabled. The runner verifies the engine's effective
-    KV capacity at init (see verify_engine_kv: the gate reads the
-    group-aware cache_config.kv_cache_size_tokens, enforces it is
+    value as null. It has no effect on this run: kv_cache_memory_bytes
+    is set (review #15), which vLLM 0.34.0 documents as ignoring
+    gpu_memory_utilization.
+  - KV cache is a FIXED 4 GiB (kv_cache_memory_bytes=4294967296,
+    ChatGPT review #15): classic sizing, extensible KV cache
+    disabled. This differs from the baseline's cache-sizing mode
+    (vLLM default extensible sizing); the prefill config, prompts,
+    sampling and data are unchanged, so only the sizing mode differs,
+    not the eval. The 4 GiB value is sized against the MEASURED
+    warmup transient (13.5 GiB reservation growth at 32K), not
+    vLLM's static 14.91 GiB suggestion (which would OOM at the first
+    prefill). The runner verifies the engine's effective KV capacity
+    at init (see verify_engine_kv: the gate reads the group-aware
+    cache_config.kv_cache_size_tokens, enforces it is
     >= max_model_len, and fails closed if it is missing; the
     num_gpu_blocks * block_size product is logged only) and fails
     before any prompt if it is below max_model_len. It also enforces
-    enable_extensible_kv_cache when that flag is exposed.
+    enable_extensible_kv_cache is False when that flag is exposed
+    (fixed sizing disables it; True would mean a different sizing
+    strategy than the reviewed one).
 
 KV-cache risk (measured, not guessed -- smoke Job 6b11f354 logs):
   Available KV cache memory was 18.02 GiB for a 40,576-token capacity,
@@ -227,17 +251,22 @@ def preflight_headroom(data_dir: Path, num_samples: int,
 
 
 def verify_engine_kv(llm, max_seq_length: int,
-                     gpu_memory_utilization_requested) -> dict:
+                     gpu_memory_utilization_requested,
+                     kv_cache_memory_bytes_requested) -> dict:
     """Engine-init KV diagnostics + capacity gate (ChatGPT reviews
-    #12 Fix 2, #13).
+    #12 Fix 2, #13, #15).
 
     Runs AFTER LLM() is constructed, BEFORE any prompt is processed.
     Reads what vLLM 0.34.0 exposes on the live engine and verifies:
       - gpu_memory_utilization was not explicitly set (we omitted it;
         the requested value is None unless --gpu-memory-utilization
         was given explicitly),
-      - enable_extensible_kv_cache is True when the flag is exposed
-        (ENFORCED, exit 2, if False -- see Gate 1 below),
+      - kv_cache_memory_bytes was passed as requested (4 GiB fixed,
+        review #15),
+      - enable_extensible_kv_cache is False when the flag is exposed
+        (ENFORCED, exit 2, if True -- see Gate 1 below; fixed KV
+        sizing disables the extensible cache, so True would mean a
+        different sizing strategy than the reviewed one),
       - cache_config.kv_cache_size_tokens -- the GROUP-AWARE KV
         capacity vLLM itself computes -- is >= max_seq_length
         (ENFORCED, exit 2, see Gate 2 below).
@@ -266,18 +295,31 @@ def verify_engine_kv(llm, max_seq_length: int,
     resolved value -- 1.0 when extensible KV cache is enabled), NOT
     cache_config.gpu_memory_utilization (the raw setting, None when
     omitted, which the old code logged as if it were the effective
-    value).
+    value). With fixed KV sizing (review #15) the extensible cache
+    is disabled, so the resolved value is NOT 1.0-by-extensible --
+    it is logged as-is, whatever vLLM reports.
+
+    Fixed-path capacity (review #15, verified against the vLLM
+    0.34.0 wheel source, not assumed): setting kv_cache_memory_bytes
+    settles enable_extensible_kv_cache to False
+    (_resolve_extensible_kv_cache, vllm/config/vllm.py: "it sizes the
+    KV cache from measured memory, which kv_cache_memory_bytes
+    overrides"), and the engine calls update_kv_cache_capacity()
+    during init when the cache is NOT extensible
+    (vllm/v1/engine/core.py), which populates kv_cache_size_tokens
+    before LLM() returns -- so the gate below works unchanged in the
+    fixed path, and a None value still means KV init did not
+    complete normally.
 
     ENFORCED (fail, exit 2, before any prompt):
       Gate 0: cache_config itself not introspectable (cannot verify
         anything about the engine's KV sizing).
-      Gate 1: enable_extensible_kv_cache exposed and False -- the
+      Gate 1: enable_extensible_kv_cache exposed and True -- the
         engine is running under a different memory-sizing strategy
-        than the reviewed one; the 0.9-cap 32K failure (Job
-        6b12e539, "No available memory for the cache blocks") is
-        what that looks like. If the flag is not exposed at all
-        (None), that is LOGGED ONLY and the run proceeds -- the
-        attribute is not guaranteed to exist on every config path.
+        than the reviewed one (fixed 4 GiB classic sizing, review
+        #15). If the flag is not exposed at all (None), that is
+        LOGGED ONLY and the run proceeds -- the attribute is not
+        guaranteed to exist on every config path.
       Gate 2: kv_cache_size_tokens missing (None) after engine
         init, or below max_seq_length.
     LOGGED-ONLY: kv_cache_memory_bytes, kv_cache_max_concurrency,
@@ -290,6 +332,7 @@ def verify_engine_kv(llm, max_seq_length: int,
         "gpu_memory_utilization_requested": gpu_memory_utilization_requested,
         "gpu_memory_utilization_explicitly_set":
             gpu_memory_utilization_requested is not None,
+        "kv_cache_memory_bytes_requested": kv_cache_memory_bytes_requested,
         "enable_extensible_kv_cache": None,
         "enable_extensible_kv_cache_source": "not exposed on cache_config",
         "kv_cache_memory_bytes": None,
@@ -364,12 +407,16 @@ def verify_engine_kv(llm, max_seq_length: int,
                 "overstate capacity for hybrid models; never used "
                 "as the gate")
     print("GDN-2 ENGINE KV CHECK:", json.dumps(info, indent=2), flush=True)
-    # Gate 1: extensible KV cache must be ON when the flag is exposed.
-    if info["enable_extensible_kv_cache"] is False:
-        print("ERROR: enable_extensible_kv_cache is False -- the engine "
-              "is running under a different memory-sizing strategy than "
-              "the reviewed one (the 0.9-cap 32K failure, Job 6b12e539, "
-              "is what that looks like). Refusing to run prompts.",
+    # Gate 1: extensible KV cache must be OFF when the flag is exposed
+    # (review #15: fixed 4 GiB classic sizing disables it). True
+    # would mean the engine is sizing from measured memory instead
+    # of the reviewed fixed value -- the extensible path that failed
+    # twice at 32K with 0 blocks fitting.
+    if info["enable_extensible_kv_cache"] is True:
+        print("ERROR: enable_extensible_kv_cache is True -- the engine "
+              "is running under extensible (measured-memory) sizing, "
+              "not the reviewed fixed 4 GiB kv_cache_memory_bytes "
+              "(ChatGPT review #15). Refusing to run prompts.",
               file=sys.stderr)
         raise SystemExit(2)
     if info["enable_extensible_kv_cache"] is None:
@@ -435,7 +482,21 @@ def main() -> int:
                          "argument to LLM() entirely (ChatGPT review #12, "
                          "Fix 2: the 0.9 cap starved the KV cache at 32K). "
                          "vLLM's own default applies; the requested value "
-                         "is recorded as null in the manifest.")
+                         "is recorded as null in the manifest. Has NO "
+                         "effect when --kv-cache-memory-bytes is set: "
+                         "vLLM documents that kv_cache_memory_bytes "
+                         "ignores gpu_memory_utilization.")
+    ap.add_argument("--kv-cache-memory-bytes", type=int, default=4294967296,
+                    help="Fixed KV cache size in bytes, passed to LLM() "
+                         "as kv_cache_memory_bytes (ChatGPT review #15: "
+                         "4 GiB fixed classic sizing, extensible KV cache "
+                         "disabled as a consequence). Sized against the "
+                         "MEASURED warmup transient (13.5 GiB reservation "
+                         "growth at 32K), not vLLM's static 14.91 GiB "
+                         "suggestion (which would OOM at the first "
+                         "prefill). Must stay <= ~5.4 GiB: 5 GiB leaves "
+                         "only 0.47 GiB margin, 6 GiB already fails the "
+                         "reservation arithmetic.")
     ap.add_argument("--eval-commit", default=None,
                     help="Git commit of the eval scripts being run "
                          "(the entrypoint passes git rev-parse HEAD of the "
@@ -547,10 +608,27 @@ def main() -> int:
             "max_num_batched_tokens": args.max_seq_length,
             "gpu_memory_utilization": args.gpu_memory_utilization,
             "gpu_memory_utilization_note": (
-                "null = NOT passed to LLM() (ChatGPT review #12, Fix 2); "
-                "vLLM 0.34.0 resolves it to 1.0 when extensible KV cache "
-                "is enabled. The engine's effective (resolved) value is "
-                "in engine_init.cache_gpu_memory_utilization."),
+                "null = NOT passed to LLM(). Has no effect on this run: "
+                "kv_cache_memory_bytes is set, and vLLM 0.34.0 "
+                "documents that kv_cache_memory_bytes ignores "
+                "gpu_memory_utilization. The engine's effective "
+                "(resolved) value is in "
+                "engine_init.cache_gpu_memory_utilization."),
+            "kv_cache_memory_bytes": args.kv_cache_memory_bytes,
+            "kv_cache_memory_bytes_note": (
+                "FIXED 4 GiB classic KV sizing (ChatGPT review #15): "
+                "setting it disables the extensible KV cache. Sized "
+                "against the MEASURED warmup transient (13.5 GiB "
+                "reservation growth at 32K), not vLLM's static 14.91 "
+                "GiB suggestion (which would OOM at the first "
+                "prefill). The cache-sizing MODE differs from the "
+                "baseline (vLLM default extensible sizing); the "
+                "prefill config, prompts, sampling and data are "
+                "unchanged. First full-length prefill is the "
+                "remaining OOM risk: the 13.5 GiB figure was measured "
+                "on the extensible warmup path, and the fixed-cache "
+                "path may allocate differently -- monitor the Job "
+                "log for it."),
             "max_num_seqs": 1,
             "enforce_eager": True,
             "distributed_executor_backend": "uni",
@@ -572,9 +650,21 @@ def main() -> int:
             "revision is taken verbatim, no HF API resolution (offline run).",
             "gpu_memory_utilization is NOT passed to LLM() (ChatGPT "
             "review #12, Fix 2): the 0.9 cap starved the KV cache at "
-            "32K. Requested value is null in this manifest; vLLM "
-            "0.34.0 resolves it to 1.0 when extensible KV cache is "
-            "enabled. The engine's effective KV capacity is verified "
+            "32K. Requested value is null in this manifest; it has "
+            "no effect here because kv_cache_memory_bytes is set, "
+            "which vLLM 0.34.0 documents as ignoring "
+            "gpu_memory_utilization.",
+            "KV cache is a FIXED 4 GiB (kv_cache_memory_bytes="
+            "4294967296, ChatGPT review #15): classic sizing, "
+            "extensible KV cache disabled. The cache-sizing MODE "
+            "differs from the baseline (vLLM default extensible "
+            "sizing); the prefill config, prompts, sampling and data "
+            "are unchanged, so only the sizing mode differs, not the "
+            "eval. The 4 GiB value is sized against the MEASURED "
+            "warmup transient (13.5 GiB reservation growth at 32K), "
+            "not vLLM's static 14.91 GiB suggestion (which would OOM "
+            "at the first prefill). The engine's effective KV "
+            "capacity (group-aware kv_cache_size_tokens) is verified "
             "at init (see engine_init) and the run fails before any "
             "prompt if it is below max_model_len.",
             "HF_HUB_OFFLINE/TRANSFORMERS_OFFLINE are set ONLY inside this "
@@ -605,9 +695,13 @@ def main() -> int:
     # --- load model (weights are the already-downloaded GGUF) ---
     from vllm import LLM, SamplingParams
     # ChatGPT review #12, Fix 2: gpu_memory_utilization is NOT passed
-    # unless --gpu-memory-utilization was given explicitly. The 0.9
-    # cap starved the KV cache at 32K; omitting the argument lets
-    # vLLM apply its own default (1.0 with extensible KV cache).
+    # unless --gpu-memory-utilization was given explicitly. (It has
+    # no effect here anyway: review #15 sets kv_cache_memory_bytes,
+    # which vLLM documents as ignoring gpu_memory_utilization.)
+    # ChatGPT review #15: kv_cache_memory_bytes IS passed (4 GiB
+    # fixed, default) -- setting it disables the extensible cache
+    # and ignores gpu_memory_utilization, so the two sizing
+    # strategies are never combined.
     llm_kwargs = dict(
         model=str(model_dir),
         load_format="qwen-gdn2-gguf",
@@ -619,6 +713,7 @@ def main() -> int:
         enable_prefix_caching=False, enable_chunked_prefill=False,
         async_scheduling=False, mamba_cache_dtype="bfloat16",
         mamba_ssm_cache_dtype="float32",
+        kv_cache_memory_bytes=args.kv_cache_memory_bytes,
         seed=args.seed)
     if args.gpu_memory_utilization is not None:
         llm_kwargs["gpu_memory_utilization"] = args.gpu_memory_utilization
@@ -641,7 +736,8 @@ def main() -> int:
                          "actual capacity this run got",
     }
     engine_info.update(verify_engine_kv(llm, args.max_seq_length,
-                                        args.gpu_memory_utilization))
+                                        args.gpu_memory_utilization,
+                                        args.kv_cache_memory_bytes))
     print("GDN-2 ENGINE INIT:", json.dumps(engine_info), flush=True)
     manifest["engine_init"] = engine_info
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
