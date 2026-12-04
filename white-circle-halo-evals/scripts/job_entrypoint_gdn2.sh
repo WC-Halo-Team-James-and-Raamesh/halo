@@ -145,6 +145,11 @@ if [ ! -d "$EVAL_DIR" ]; then
   git clone --depth 1 "$EVAL_REPO" "$EVAL_DIR"
 fi
 cd "$EVAL_DIR"
+# Record the exact eval-scripts commit in the run manifest (ChatGPT
+# review #12): the runner takes it as --eval-commit. Guarded so a
+# missing .git never kills the Job under set -e.
+EVAL_COMMIT="$(git -C "$EVAL_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+echo "Eval-scripts commit: $EVAL_COMMIT"
 EVALS="$EVAL_DIR/white-circle-halo-evals"
 [ -d "$EVALS" ] || EVALS="$EVAL_DIR"
 
@@ -285,6 +290,7 @@ python3 "$EVALS/scripts/run_ruler_vllm_gdn2.py" \
   --model-dir "$MODEL_DIR" --gguf-path "$GGUF_PATH" \
   --gdn2-model-json "$GDN2_MODEL_JSON" \
   --hf-jobs-vllm-commit "$HF_JOBS_VLLM_COMMIT" \
+  --eval-commit "$EVAL_COMMIT" \
   --max-seq-length "$LENGTH" --num-samples "$SAMPLES" &
 RUNNER_PID=$!
 RUNNER_STATUS=0

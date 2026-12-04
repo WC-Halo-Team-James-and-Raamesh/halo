@@ -48,7 +48,23 @@ esac
 
 [ -f "$HF_JOBS" ] || { echo "ERROR: hf_jobs.py not found: $HF_JOBS"; exit 1; }
 
+# SHA guard (ChatGPT review #12): the Job must run exactly the
+# reviewed commit. A hardcoded literal can never equal its own
+# commit's hash, so EXPECTED_SHA is resolved at submit time from the
+# pushed branch HEAD (git ls-remote) -- after `git push`, that IS the
+# reviewed commit -- and may be overridden (EXPECTED_SHA=<sha>) to
+# pin a specific SHA. It is printed here, embedded in the remote
+# command, and verified inside the Job immediately after cloning; a
+# mismatch stops the Job before the entrypoint (and before any GPU
+# time is spent). The Mac-side hf CLI command embeds the literal
+# reviewed SHA instead (see chatgpt-gdn2-review-10.md).
+if [ -z "${EXPECTED_SHA:-}" ]; then
+  EXPECTED_SHA="$(git ls-remote "$EVAL_REPO" "refs/heads/$EVAL_BRANCH" | cut -f1)"
+fi
+[ -n "$EXPECTED_SHA" ] || { echo "ERROR: could not resolve EXPECTED_SHA from $EVAL_REPO ($EVAL_BRANCH) -- is the branch pushed?"; exit 1; }
+
 echo "Submitting GDN-2 RULER: length=$LENGTH label=$LABEL timeout=$TIMEOUT"
+echo "  expected SHA: $EXPECTED_SHA"
 echo "  eval repo:   $EVAL_REPO (branch $EVAL_BRANCH)"
 echo "  upload repo: $UPLOAD_REPO"
 echo "  model:       RaameshB/qwen38-27b-gdn2-bf16-gguf (GGUF, patched vLLM)"
@@ -69,12 +85,21 @@ echo "This spends HF credits (a100-large, \$2.50/hr, billed per minute)."
 CMD="apt-get update -qq && apt-get install -y -qq git; \
 export EVAL_REPO='$EVAL_REPO' EVAL_BRANCH='$EVAL_BRANCH' UPLOAD_REPO='$UPLOAD_REPO' MODE='gdn2' LENGTH='$LENGTH'; \
 git clone --depth 1 --branch \"\$EVAL_BRANCH\" \"\$EVAL_REPO\" /workspace/evals && \
+HEAD_SHA=\$(git -C /workspace/evals rev-parse HEAD); echo \"CHECKOUT SHA: \$HEAD_SHA\"; [ \"\$HEAD_SHA\" = '$EXPECTED_SHA' ] || { echo \"WRONG CHECKOUT, STOPPING (expected $EXPECTED_SHA)\"; exit 1; }; \
 bash /workspace/evals/white-circle-halo-evals/scripts/job_entrypoint_gdn2.sh"
 case "$CMD" in
   *'$EVAL_BRANCH'*'$EVAL_REPO'*)
     echo "Quoting check passed: remote \$EVAL_BRANCH / \$EVAL_REPO references preserved in payload" ;;
   *)
     echo "ERROR: submit payload lost remote variable references (quoting bug) -- aborting before spending credits"
+    echo "Payload was: $CMD"
+    exit 1 ;;
+esac
+case "$CMD" in
+  *'rev-parse HEAD'*"$EXPECTED_SHA"*)
+    echo "SHA guard check passed: checkout verification embedded in payload (expected $EXPECTED_SHA)" ;;
+  *)
+    echo "ERROR: submit payload lost the SHA guard -- aborting before spending credits"
     echo "Payload was: $CMD"
     exit 1 ;;
 esac
