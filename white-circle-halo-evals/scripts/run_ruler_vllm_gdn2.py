@@ -190,7 +190,8 @@ def load_task_entries(data_dir: Path, task: str, num_samples: int) -> list:
 
 
 def preflight_headroom(data_dir: Path, num_samples: int,
-                       max_seq_length: int, tokenizer) -> dict:
+                       max_seq_length: int, tokenizer,
+                       tasks: list | None = None) -> dict:
     """Authoritative headroom gate (ChatGPT review #6, fix 2).
 
     Tokenizes EVERY prompt this run will send -- input + answer_prefix,
@@ -205,7 +206,7 @@ def preflight_headroom(data_dir: Path, num_samples: int,
     worst = None
     per_task = {}
     total = 0
-    for task in TASKS:
+    for task in (tasks or TASKS):
         entries = load_task_entries(data_dir, task, num_samples)
         task_worst = None
         for entry in entries:
@@ -503,9 +504,23 @@ def main() -> int:
                          "cloned repo). Recorded in the manifest so a run "
                          "can be traced to the exact reviewed scripts; "
                          "None = not provided (manifest records null).")
+    ap.add_argument("--tasks", default=None,
+                    help="Comma-separated task subset (default: all 9 RULER "
+                         "tasks). A name outside TASKS is allowed only if "
+                         "its test.jsonl exists under --data-dir -- used for "
+                         "the custom overwrite_1 task.")
     args = ap.parse_args()
 
     data_dir = Path(args.data_dir)
+    if args.tasks:
+        tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+        unknown = [t for t in tasks
+                   if t not in TASKS and not (data_dir / t / "test.jsonl").exists()]
+        if unknown:
+            print(f"ERROR: unknown task(s): {unknown}", file=sys.stderr)
+            return 2
+    else:
+        tasks = list(TASKS)
     out_dir = Path(args.out_dir)
     model_dir = Path(args.model_dir)
     gguf_path = Path(args.gguf_path)
@@ -689,7 +704,8 @@ def main() -> int:
               f"{exc}", file=sys.stderr)
         return 2
     manifest["preflight_headroom"] = preflight_headroom(
-        data_dir, args.num_samples, args.max_seq_length, snapshot_tokenizer)
+        data_dir, args.num_samples, args.max_seq_length, snapshot_tokenizer,
+        tasks=tasks)
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     # --- load model (weights are the already-downloaded GGUF) ---
@@ -744,7 +760,7 @@ def main() -> int:
 
     # --- run task by task, writing + flushing after each one ---
     # Identical to run_ruler_vllm.py from here down.
-    for task in TASKS:
+    for task in tasks:
         t0 = time.time()
         path = data_dir / task / "test.jsonl"
         entries = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]

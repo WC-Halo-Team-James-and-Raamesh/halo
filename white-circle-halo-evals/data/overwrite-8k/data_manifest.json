@@ -1,0 +1,13 @@
+{
+ "task": "overwrite_1",
+ "description": "Custom overwrite/interference task: early color fact, later overwrite (or unrelated update for preservation), distractors. Tests GDN-2 decoupled erase/write gates.",
+ "tokenizer_path": "Qwen/Qwen3.8-27B",
+ "model_template_type": "base",
+ "num_samples": 25,
+ "max_seq_length": 8192,
+ "seed": 42,
+ "subtypes": {
+  "overwrite": 13,
+  "preservation": 12
+ }
+}

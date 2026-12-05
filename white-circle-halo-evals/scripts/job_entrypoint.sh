@@ -62,10 +62,18 @@ if [ "$MODE" = "baseline" ]; then
   # SAMPLES is FIXED per length (ChatGPT full-baseline review): no
   # ${SAMPLES:-...} env override, so a stray SAMPLES in the environment
   # cannot silently change the number of examples per task.
-  DATA_DIR="/workspace/data/$LABEL"
+  # Overwrite-task runs (see FUTURE_WORK.md): LABEL_OVERRIDE /
+  # DATA_LABEL_OVERRIDE / TASKS let one Job run a single custom task
+  # (e.g. LENGTH=8192 LABEL_OVERRIDE=overwrite-8k-baseline
+  # DATA_LABEL_OVERRIDE=overwrite-8k TASKS=overwrite_1). Defaults keep
+  # the 9-task RULER runs unchanged.
+  LABEL="${LABEL_OVERRIDE:-$LABEL}"
+  DATA_LABEL="${DATA_LABEL_OVERRIDE:-$LABEL}"
+  DATA_DIR="/workspace/data/$DATA_LABEL"
   OUT_DIR="/workspace/results/$LABEL"
 else
   LABEL="smoke-8k"
+  DATA_LABEL="smoke-8k"
   DATA_DIR="/workspace/data/smoke-8k"
   OUT_DIR="/workspace/results/smoke-8k"
 fi
@@ -116,14 +124,14 @@ fi
 # 1. Data generation + inspection (CPU only, tokenizer download only -- no weights yet)
 # Prefer the pre-generated, locally validated data shipped in the repo:
 # it avoids re-running RULER prepare.py (and its NLTK punkt download) in the Job.
-if [ -d "$EVALS/data/$LABEL/niah_single_1" ]; then
-  echo "Using pre-generated data from $EVALS/data/$LABEL"
+if [ -n "$(find "$EVALS/data/$DATA_LABEL" -name test.jsonl -print -quit 2>/dev/null)" ]; then
+  echo "Using pre-generated data from $EVALS/data/$DATA_LABEL"
   mkdir -p "$DATA_DIR"
-  cp -r "$EVALS/data/$LABEL/." "$DATA_DIR/"
+  cp -r "$EVALS/data/$DATA_LABEL/." "$DATA_DIR/"
 else
   python3 "$EVALS/scripts/prepare_data.py" --out-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN"
 fi
-python3 "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN"
+python3 "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN" ${TASKS:+--tasks "$TASKS"}
 # inspect_data.py exits non-zero on problems; set -e stops the job here, before any GPU inference.
 
 # FlashInfer sampler fix (smoke Job #4, 6b10dafc2568543f63de7631):
@@ -144,7 +152,8 @@ export VLLM_USE_FLASHINFER_SAMPLER=0
 python3 "$EVALS/scripts/run_ruler_vllm.py" \
   --data-dir "$DATA_DIR" --out-dir "$OUT_DIR" \
   --max-seq-length "$MAXLEN" --num-samples "$SAMPLES" \
-  ${MODEL_REVISION:+--revision "$MODEL_REVISION"} &
+  ${MODEL_REVISION:+--revision "$MODEL_REVISION"} \
+  ${TASKS:+--tasks "$TASKS"} &
 RUNNER_PID=$!
 RUNNER_STATUS=0
 while kill -0 "$RUNNER_PID" 2>/dev/null; do

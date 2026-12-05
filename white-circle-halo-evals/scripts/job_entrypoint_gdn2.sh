@@ -108,6 +108,13 @@ case "$LENGTH" in
   32768) DATA_LABEL="baseline-32k";;
   65536) DATA_LABEL="baseline-64k";;
 esac
+# Overwrite-task runs (see FUTURE_WORK.md): LABEL_OVERRIDE /
+# DATA_LABEL_OVERRIDE / TASKS let one Job run a single custom task
+# (e.g. LENGTH=8192 LABEL_OVERRIDE=overwrite-8k-gdn2
+# DATA_LABEL_OVERRIDE=overwrite-8k TASKS=overwrite_1) without touching
+# the LENGTH case. Defaults keep the 9-task RULER runs unchanged.
+LABEL="${LABEL_OVERRIDE:-$LABEL}"
+DATA_LABEL="${DATA_LABEL_OVERRIDE:-$DATA_LABEL}"
 EVAL_DIR="/workspace/evals"
 DATA_DIR="/workspace/data/$DATA_LABEL"
 OUT_DIR="/workspace/results/$LABEL"
@@ -168,14 +175,14 @@ fi
 
 # 1. Data + inspection (CPU only, no weights yet). Same prompts as the
 #    baseline: pre-generated data shipped in the repo.
-if [ -d "$EVALS/data/$DATA_LABEL/niah_single_1" ]; then
+if [ -n "$(find "$EVALS/data/$DATA_LABEL" -name test.jsonl -print -quit 2>/dev/null)" ]; then
   echo "Using pre-generated data from $EVALS/data/$DATA_LABEL"
   mkdir -p "$DATA_DIR"
   cp -r "$EVALS/data/$DATA_LABEL/." "$DATA_DIR/"
 else
   "$CPU_PY" "$EVALS/scripts/prepare_data.py" --out-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH"
 fi
-"$CPU_PY" "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH"
+"$CPU_PY" "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$LENGTH" ${TASKS:+--tasks "$TASKS"}
 # inspect_data.py exits non-zero on problems; set -e stops the job here.
 
 # 2. GDN-2 bootstrap -- Raamesh's smoke-Job commands, then
@@ -291,7 +298,8 @@ python3 "$EVALS/scripts/run_ruler_vllm_gdn2.py" \
   --gdn2-model-json "$GDN2_MODEL_JSON" \
   --hf-jobs-vllm-commit "$HF_JOBS_VLLM_COMMIT" \
   --eval-commit "$EVAL_COMMIT" \
-  --max-seq-length "$LENGTH" --num-samples "$SAMPLES" &
+  --max-seq-length "$LENGTH" --num-samples "$SAMPLES" \
+  ${TASKS:+--tasks "$TASKS"} &
 RUNNER_PID=$!
 RUNNER_STATUS=0
 while kill -0 "$RUNNER_PID" 2>/dev/null; do

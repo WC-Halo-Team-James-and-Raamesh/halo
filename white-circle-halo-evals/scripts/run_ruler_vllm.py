@@ -95,9 +95,23 @@ def main() -> int:
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     ap.add_argument("--max-num-seqs", type=int, default=None,
                     help="Defaults to 4 at 8K, 1 at >=32K.")
+    ap.add_argument("--tasks", default=None,
+                    help="Comma-separated task subset (default: all 9 RULER "
+                         "tasks). A name outside TASKS is allowed only if "
+                         "its test.jsonl exists under --data-dir -- used for "
+                         "the custom overwrite_1 task.")
     args = ap.parse_args()
 
     data_dir = Path(args.data_dir)
+    if args.tasks:
+        tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+        unknown = [t for t in tasks
+                   if t not in TASKS and not (data_dir / t / "test.jsonl").exists()]
+        if unknown:
+            print(f"ERROR: unknown task(s): {unknown}", file=sys.stderr)
+            return 2
+    else:
+        tasks = list(TASKS)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -164,7 +178,7 @@ def main() -> int:
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     # --- run task by task, writing + flushing after each one ---
-    for task in TASKS:
+    for task in tasks:
         t0 = time.time()
         path = data_dir / task / "test.jsonl"
         entries = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]

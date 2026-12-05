@@ -77,9 +77,23 @@ def main() -> int:
     ap.add_argument("--max-seq-length", type=int, default=8192)
     ap.add_argument("--tokenizer-path", default="Qwen/Qwen3.8-27B")
     ap.add_argument("--samples-to-print", type=int, default=2)
+    ap.add_argument("--tasks", default=None,
+                    help="Comma-separated task subset (default: all 9 RULER "
+                         "tasks). A name outside TASKS is allowed only if "
+                         "its test.jsonl exists under --data-dir -- used for "
+                         "the custom overwrite_1 task.")
     args = ap.parse_args()
 
     data_dir = Path(args.data_dir)
+    if args.tasks:
+        tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+        unknown = [t for t in tasks
+                   if t not in TASKS and not (data_dir / t / "test.jsonl").exists()]
+        if unknown:
+            print(f"ERROR: unknown task(s): {unknown}", file=sys.stderr)
+            return 2
+    else:
+        tasks = list(TASKS)
     tok = load_tokenizer(args.tokenizer_path)
     # Length shortfalls are warnings, not fatal problems, when the task is
     # still long-context (>= 5000 tokens). Known case: niah_multikey_3
@@ -91,7 +105,7 @@ def main() -> int:
     report: dict = {"tasks": {}, "problems": [], "warnings": []}
     ok = True
 
-    for task in TASKS:
+    for task in tasks:
         path = data_dir / task / "test.jsonl"
         if not path.exists():
             report["problems"].append(f"{task}: missing {path}")
