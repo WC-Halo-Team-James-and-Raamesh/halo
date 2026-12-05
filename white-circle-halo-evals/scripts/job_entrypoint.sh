@@ -135,6 +135,28 @@ if [ -n "$(find "$EVALS/data/$DATA_LABEL" -name test.jsonl -print -quit 2>/dev/n
 else
   python3 "$EVALS/scripts/prepare_data.py" --out-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN"
 fi
+# Custom-task sample count (ChatGPT review #22): the 9 RULER tasks ship
+# 25 examples at 8K and 50 at 32K/64K, but a custom task (overwrite_1)
+# has exactly 25 at every length. When TASKS names a single task whose
+# test.jsonl exists in the data dir, SAMPLES comes from its record
+# count -- otherwise inspect_data.py --num-samples would demand 50
+# records that do not exist and fail the Job before any inference.
+# The LENGTH default stays untouched for the 9-task runs, and the
+# override is logged loudly. Used consistently afterwards for
+# inspection, the runner invocation, and (via --num-samples) the
+# runner's own headroom preflight.
+case "${TASKS:-}" in
+  ""|*,*) ;;
+  *)
+    if [ -f "$DATA_DIR/$TASKS/test.jsonl" ]; then
+      CUSTOM_SAMPLES="$(wc -l < "$DATA_DIR/$TASKS/test.jsonl" | tr -d ' ')"
+      if [ "$CUSTOM_SAMPLES" -gt 0 ] 2>/dev/null; then
+        echo "Custom task $TASKS: SAMPLES overridden $SAMPLES -> $CUSTOM_SAMPLES (records in test.jsonl)"
+        SAMPLES="$CUSTOM_SAMPLES"
+      fi
+    fi
+    ;;
+esac
 python3 "$EVALS/scripts/inspect_data.py" --data-dir "$DATA_DIR" --num-samples "$SAMPLES" --max-seq-length "$MAXLEN" ${TASKS:+--tasks "$TASKS"}
 # inspect_data.py exits non-zero on problems; set -e stops the job here, before any GPU inference.
 

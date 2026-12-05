@@ -82,6 +82,72 @@ def resolve_revision(model: str, revision: str | None) -> str:
     return sha
 
 
+def preflight_headroom(data_dir: Path, num_samples: int,
+                       max_seq_length: int, tokenizer,
+                       tasks: list | None = None) -> dict:
+    """Authoritative headroom gate (ChatGPT review #22; mirrors the
+    GDN-2 runner's preflight_headroom).
+
+    Tokenizes EVERY prompt this run will send -- input + answer_prefix,
+    exactly as prompt_text() builds it -- with the tokenizer from the
+    EXACT resolved model revision (not the default Qwen tokenizer
+    path, which may resolve to a different revision than the pinned
+    model revision), and checks prompt tokens + task max_tokens <=
+    max_seq_length. Runs BEFORE the LLM engine is constructed, so a
+    too-long prompt fails fast with no GPU time spent. Returns the
+    measured worst case; raises SystemExit(2) on any overflow (no
+    silent truncation, no lowering of max_tokens).
+    """
+    worst = None
+    per_task = {}
+    total = 0
+    for task in (tasks or TASKS):
+        path = data_dir / task / "test.jsonl"
+        entries = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        entries = entries[:num_samples]
+        task_worst = None
+        for entry in entries:
+            prompt = prompt_text(entry)
+            # tokenizer.encode default (add_special_tokens=True) matches
+            # vLLM's prompt tokenization path for this tokenizer (Qwen
+            # adds no BOS/EOS on encode). len() is the prompt token count
+            # vLLM will see, before generation.
+            n = len(tokenizer.encode(prompt))
+            need = n + MAX_TOKENS[family(task)]
+            total += 1
+            if task_worst is None or need > task_worst["prompt_plus_gen"]:
+                task_worst = {"task": task, "index": entry.get("index"),
+                              "prompt_tokens": n, "max_tokens": MAX_TOKENS[family(task)],
+                              "prompt_plus_gen": need}
+            if worst is None or need > worst["prompt_plus_gen"]:
+                worst = dict(task_worst)
+        per_task[task] = task_worst
+    headroom = max_seq_length - worst["prompt_plus_gen"]
+    result = {
+        "tokenizer": "snapshot tokenizer from resolved model revision (AutoTokenizer)",
+        "max_model_len": max_seq_length,
+        "num_prompts_checked": total,
+        "longest_prompt_tokens": worst["prompt_tokens"],
+        "longest_prompt_task": worst["task"],
+        "longest_prompt_index": worst["index"],
+        "worst_prompt_plus_gen": worst["prompt_plus_gen"],
+        "headroom_tokens": headroom,
+        "per_task_worst": per_task,
+    }
+    print("HEADROOM PREFLIGHT:", json.dumps(result, indent=2), flush=True)
+    if headroom < 0:
+        print(f"ERROR: headroom preflight FAILED: worst prompt "
+              f"({worst['task']} index={worst['index']}) is "
+              f"{worst['prompt_tokens']} tokens + "
+              f"{worst['max_tokens']} generation = "
+              f"{worst['prompt_plus_gen']}, which exceeds "
+              f"max_model_len={max_seq_length} by {-headroom} tokens. "
+              f"Refusing to start inference -- do NOT truncate or lower "
+              f"max_tokens silently.", file=sys.stderr)
+        raise SystemExit(2)
+    return result
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data-dir", required=True)
@@ -156,6 +222,33 @@ def main() -> int:
         },
         "tasks": {},
     }
+
+    # --- headroom preflight (ChatGPT review #22) ---
+    # Tokenize every prompt with the tokenizer from the EXACT resolved
+    # model revision, BEFORE the LLM engine is constructed. Fails
+    # (exit 2) if any prompt + generation exceeds max_model_len. This
+    # is the authoritative gate: inspect_data.py in the entrypoint
+    # uses the default Qwen tokenizer path, which may resolve to a
+    # different revision than the pinned model revision -- do not rely
+    # on it for the 11-token 32K margin. Only tokenizer files are
+    # downloaded here (a few MB); the weights still come via vLLM.
+    from huggingface_hub import snapshot_download
+    from transformers import AutoTokenizer
+    try:
+        tok_dir = snapshot_download(
+            repo_id=args.model, revision=revision,
+            allow_patterns=["tokenizer.json", "tokenizer_config.json",
+                            "vocab.json", "merges.txt",
+                            "special_tokens_map.json", "added_tokens.json"])
+        snapshot_tokenizer = AutoTokenizer.from_pretrained(tok_dir)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: cannot load tokenizer for {args.model}@{revision}: "
+              f"{exc}", file=sys.stderr)
+        return 2
+    manifest["preflight_headroom"] = preflight_headroom(
+        data_dir, args.num_samples, args.max_seq_length, snapshot_tokenizer,
+        tasks=tasks)
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     # --- load model (this downloads ~55GB of weights on first run) ---
     from vllm import LLM, SamplingParams
