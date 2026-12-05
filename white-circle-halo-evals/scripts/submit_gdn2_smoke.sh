@@ -28,11 +28,15 @@
 # exactly the reviewed commit, never whatever the branch HEAD
 # happens to be at submit time.
 #
-# Timeout / cost (a100-large $2.50/hr, billed per minute):
+# Timeout / cost (a100-large $2.50/hr, h200 $5.00/hr, billed per minute):
 #   8K  25/task, 225 prompts, timeout 2h, max $5.00
 #   Expected: ~8 min bootstrap (pip + patch + 64.6 GB GGUF download +
 #   load, cf. smoke Job 6b11f354: 465s total for 1 prompt) + ~15-20 min
 #   inference (baseline 8K took 18 min) = ~30 min, ~$1.25.
+#   64K runs on h200 (see LENGTH case below): expected ~4-4.5h
+#   inference (baseline 64K took 2h45m on A100; GDN-2 32K took 2h14m
+#   and 64K is ~2.08x the 32K time) + bootstrap = ~$22-25, max $30
+#   at the 6h timeout.
 set -euo pipefail
 
 EVAL_REPO="${EVAL_REPO:?set EVAL_REPO to the git URL containing these scripts}"
@@ -43,12 +47,19 @@ LENGTH="${LENGTH:-8192}"
 HF_JOBS="$HOME/workspace/custom-connectors/custom.huggingface/bin/hf_jobs.py"
 
 case "$LENGTH" in
-  8192)  LABEL="gdn2-8k";  TIMEOUT="2h";;
-  32768) LABEL="gdn2-32k"; TIMEOUT="4h";;
-  65536) LABEL="gdn2-64k"; TIMEOUT="6h";;
+  8192)  LABEL="gdn2-8k";  TIMEOUT="2h"; FLAVOR="a100-large";;
+  32768) LABEL="gdn2-32k"; TIMEOUT="4h"; FLAVOR="a100-large";;
+  65536) LABEL="gdn2-64k"; TIMEOUT="6h"; FLAVOR="h200";;
   *) echo "ERROR: unsupported LENGTH=$LENGTH (8192, 32768, or 65536)"; exit 1;;
 esac
-# TIMEOUT is FIXED per length: no ${TIMEOUT:-...} env override.
+# TIMEOUT and FLAVOR are FIXED per length: no ${TIMEOUT:-...} /
+# ${FLAVOR:-...} env override. 64K runs on h200 (1x H200 141 GB,
+# $5.00/hr, verified via `hf_jobs.py hardware`): 64K cannot fit on
+# 1x A100 80GB -- the warmup transient alone extrapolates to ~27 GiB
+# reservation growth, 59.76 + 27 = ~87 GiB > 79.25 GiB device. The
+# 4 GiB fixed KV that worked at 32K gives only 78 blocks, below the
+# 82 one 64K request needs; the runner defaults to 8 GiB at 65536
+# (see run_ruler_vllm_gdn2.py --kv-cache-memory-bytes).
 
 [ -f "$HF_JOBS" ] || { echo "ERROR: hf_jobs.py not found: $HF_JOBS"; exit 1; }
 
@@ -69,7 +80,7 @@ esac
 # see chatgpt-gdn2-review-10.md.)
 : "${EXPECTED_SHA:?EXPECTED_SHA is required: pass EXPECTED_SHA=<pushed, ChatGPT-reviewed commit hash> -- the Job must run exactly that commit}"
 
-echo "Submitting GDN-2 RULER: length=$LENGTH label=$LABEL timeout=$TIMEOUT"
+echo "Submitting GDN-2 RULER: length=$LENGTH label=$LABEL timeout=$TIMEOUT flavor=$FLAVOR"
 echo "  expected SHA: $EXPECTED_SHA"
 echo "  eval repo:   $EVAL_REPO (branch $EVAL_BRANCH)"
 echo "  upload repo: $UPLOAD_REPO"
@@ -114,7 +125,7 @@ echo "Payload: $CMD"
 python3 "$HF_JOBS" run \
   --namespace "$NAMESPACE" \
   --image pytorch/pytorch:2.14.0-cuda13.0-cudnn9-devel \
-  --flavor a100-large \
+  --flavor "$FLAVOR" \
   --timeout "$TIMEOUT" \
   --name "halo-ruler-$LABEL" \
   -- bash -c "$CMD"
