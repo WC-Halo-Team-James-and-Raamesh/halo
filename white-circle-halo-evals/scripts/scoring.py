@@ -81,15 +81,40 @@ def is_ambiguous(prediction: str, early_color, expected) -> bool:
     return early in pred and exp in pred
 
 
+def score_one_strict(prediction: str, early_color, expected) -> float:
+    """Strict overwrite score (v2). Same substring rule as score_one,
+    plus the early (old) color must be ABSENT from the prediction.
+    Only meaningful when the two colors differ (overwrite subtype):
+    "blue, now green" scores 1 under score_one but 0 here, because
+    the model hedged instead of committing to the new value. When
+    early == expected (preservation) or there is no early color, this
+    is exactly score_one. Returns 0..1."""
+    early = normalise(str(early_color)) if early_color else ""
+    single = _single_expected(expected)
+    exp = normalise(str(single)) if single else ""
+    if not exp:
+        return 0.0
+    pred = normalise(prediction)
+    if exp not in pred:
+        return 0.0
+    if early and early != exp and early in pred:
+        return 0.0
+    return 1.0
+
+
 def subtype_report(records: list[dict]) -> dict:
     """Subtype-level metrics for tasks with subtype metadata (the
     overwrite task: records carry "subtype", "score", "early_color",
-    "expected_answer", "actual_answer"). Returns the overwrite mean,
-    the preservation mean, per-subtype counts, and the ambiguous
-    count. When no record carries a subtype (the 9 RULER tasks) all
-    means are None and the ambiguous count is None -- not applicable,
-    not zero."""
+    "expected_answer", "actual_answer"). Returns the overwrite mean
+    (lenient substring rule, comparable with v1 runs), the strict
+    overwrite mean (v2: new color present AND old color absent --
+    the discriminating metric, since v1 showed both models at 1.0
+    lenient with ambiguous_count 13/13), the preservation mean,
+    per-subtype counts, and the ambiguous count. When no record
+    carries a subtype (the 9 RULER tasks) all means are None and
+    the ambiguous count is None -- not applicable, not zero."""
     by_subtype: dict[str, list[float]] = {}
+    strict_scores: list[float] = []
     ambiguous = 0
     has_subtype = False
     for r in records:
@@ -98,6 +123,10 @@ def subtype_report(records: list[dict]) -> dict:
             continue
         has_subtype = True
         by_subtype.setdefault(subtype, []).append(r["score"])
+        if subtype == "overwrite":
+            strict_scores.append(score_one_strict(
+                r.get("actual_answer", ""), r.get("early_color"),
+                r.get("expected_answer")))
         if is_ambiguous(r.get("actual_answer", ""), r.get("early_color"),
                         r.get("expected_answer")):
             ambiguous += 1
@@ -108,6 +137,8 @@ def subtype_report(records: list[dict]) -> dict:
 
     return {
         "overwrite_mean": mean("overwrite"),
+        "overwrite_strict_mean": (
+            sum(strict_scores) / len(strict_scores) if strict_scores else None),
         "preservation_mean": mean("preservation"),
         "overwrite_n": len(by_subtype.get("overwrite", [])),
         "preservation_n": len(by_subtype.get("preservation", [])),

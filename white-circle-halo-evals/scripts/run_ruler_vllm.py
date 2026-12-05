@@ -228,6 +228,7 @@ def main() -> int:
             "task": task, "context_length": args.max_seq_length,
             "num_samples": len(scored), "mean_score": mean,
             "overwrite_mean": sub_report["overwrite_mean"],
+            "overwrite_strict_mean": sub_report["overwrite_strict_mean"],
             "preservation_mean": sub_report["preservation_mean"],
             "ambiguous_count": sub_report["ambiguous_count"],
             "seconds": round(time.time() - t0, 1),

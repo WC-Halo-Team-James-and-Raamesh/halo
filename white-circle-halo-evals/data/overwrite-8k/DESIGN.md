@@ -48,30 +48,52 @@ AND respect recency.
 ## How to read the score
 
 Scoring is the shared `scripts/scoring.py` substring rule (expected
-color word in the normalised prediction). Reference points, computed
-from the data itself (no model needed):
+color word in the normalised prediction). Report the two subtype
+means separately, not just the overall mean: a model can be perfect
+on overwrite and broken on preservation (or vice versa), and the
+split is the diagnosis.
+
+**v2 — the strict overwrite mean (added Dec 5, 2026, after the v1
+runs).** The v1 runs showed the lenient rule cannot discriminate at
+8K: both models scored overwrite_mean 1.0 with ambiguous_count
+13/13 — every overwrite answer stated BOTH colors ("blue, now
+green"), which the substring rule awards 1. So `subtype_report`
+now also returns `overwrite_strict_mean`: an overwrite example
+scores 1 only when the new color is present AND the old color is
+absent. The lenient `overwrite_mean` is kept alongside it, so v2
+runs stay comparable with v1. Reference points on the real data:
 
 - A model that **cannot erase** — always answers the early color —
-  scores **0.48** (12/25: preservation only, overwrite 0/13).
+  scores overwrite_mean 0.0 and overwrite_strict_mean 0.0 (overall
+  0.48 lenient: preservation only, 12/25).
+- A model that **hedges** — answers both colors — scores
+  overwrite_mean 1.0 but overwrite_strict_mean **0.0** (this is what
+  both models did in v1).
 - A model that **answers the most recent assignment to the queried
-  project** scores **1.0**.
+  project, stating only the new color**, scores 1.0 on both.
 - A model that answers the **last color word in the prompt**
   (recency heuristic, ignoring which project it belongs to) scores
   **0.0** — the last color in the prompt is always a distractor color,
   by construction. So a high score cannot be faked by recency alone.
 
-Report the two subtype means separately, not just the overall mean:
-a model can be perfect on overwrite and broken on preservation (or
-vice versa), and the split is the diagnosis. The interesting
-comparison is baseline-vs-swapped per subtype, and (later)
-equivalence-init vs Astra-init vs trained.
+Caveat (ChatGPT review #21): strict containment is conservative —
+it can reject an otherwise correct answer if the old color appears
+incidentally in an unrelated part of the response. Treat
+overwrite_strict_mean as a diagnostic, not a universal measure of
+overwrite reasoning, and inspect the raw predictions alongside it.
+
+The interesting comparison is baseline-vs-swapped on
+overwrite_strict_mean, with preservation_mean as the guard against
+over-eager overwriting, and (later) equivalence-init vs Astra-init
+vs trained.
 
 ## Known limits
 
-- Single color word answers: a model that outputs both colors
-  ("blue, now green") scores 1 by the substring rule — same leniency
-  as the RULER needle tasks. Raw predictions are saved, so any such
-  case can be re-checked by hand.
+- Single color word answers: under the v1 lenient rule a model that
+  outputs both colors ("blue, now green") scores 1 — same leniency
+  as the RULER needle tasks. The v2 `overwrite_strict_mean` closes
+  this: both-colors answers score 0 there. Raw predictions are
+  saved, so any such case can be re-checked by hand.
 - 8K only, 25 examples. If the signal is real, extend to 32K with the
   same generator (change `MAX_PROMPT_TOKENS` / target and `LENGTH`).
 - The task is custom, not part of official RULER — say so in any

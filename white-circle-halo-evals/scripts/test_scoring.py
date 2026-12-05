@@ -10,7 +10,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from scoring import is_ambiguous, normalise, score_examples, score_one, subtype_report
+from scoring import (is_ambiguous, normalise, score_examples, score_one,
+                      score_one_strict, subtype_report)
 
 CASES = [
     # (prediction, expected, want)
@@ -51,7 +52,18 @@ def main() -> int:
     assert is_ambiguous("", "blue", ["green"]) is False
     assert is_ambiguous("blue, now green", "blue", ["blue", "green"]) is False  # multi-value: undefined
     print("ok: is_ambiguous flags both-colors answers only when the colors differ")
+    # Strict overwrite score (v2): new color present AND old color absent.
+    assert score_one_strict("green", "blue", ["green"]) == 1.0
+    assert score_one_strict("blue, now green", "blue", ["green"]) == 0.0  # hedged
+    assert score_one_strict("blue", "blue", ["green"]) == 0.0  # cannot erase
+    assert score_one_strict("red", "blue", ["green"]) == 0.0  # neither color
+    assert score_one_strict("white", "white", ["white"]) == 1.0  # preservation: same as score_one
+    assert score_one_strict("", "blue", ["green"]) == 0.0
+    assert score_one_strict("green", None, ["green"]) == 1.0  # no early color: same as score_one
+    print("ok: score_one_strict awards 1 only when the new color is present and the old color is absent")
     # Subtype report: split means + ambiguous count; None when no subtype.
+    # The third overwrite record ("blue, now green") is lenient 1.0 but
+    # strict 0.0, so overwrite_strict_mean is 1/3 while overwrite_mean is 2/3.
     report = subtype_report([
         {"subtype": "overwrite", "score": 1.0, "early_color": "blue",
          "expected_answer": ["green"], "actual_answer": "green"},
@@ -62,13 +74,15 @@ def main() -> int:
         {"subtype": "preservation", "score": 1.0, "early_color": "white",
          "expected_answer": ["white"], "actual_answer": "white"},
     ])
-    assert report == {"overwrite_mean": 2 / 3, "preservation_mean": 1.0,
+    assert report == {"overwrite_mean": 2 / 3, "overwrite_strict_mean": 1 / 3,
+                      "preservation_mean": 1.0,
                       "overwrite_n": 3, "preservation_n": 1,
                       "ambiguous_count": 1}, report
-    print("ok: subtype_report splits overwrite/preservation means and counts ambiguous answers")
+    print("ok: subtype_report splits overwrite/preservation means, adds the strict overwrite mean, and counts ambiguous answers")
     plain = subtype_report([{"score": 1.0, "expected_answer": "42",
                              "actual_answer": "42"}])
-    assert plain == {"overwrite_mean": None, "preservation_mean": None,
+    assert plain == {"overwrite_mean": None, "overwrite_strict_mean": None,
+                     "preservation_mean": None,
                      "overwrite_n": 0, "preservation_n": 0,
                      "ambiguous_count": None}, plain
     print("ok: subtype_report is all-None for tasks without subtype metadata")
