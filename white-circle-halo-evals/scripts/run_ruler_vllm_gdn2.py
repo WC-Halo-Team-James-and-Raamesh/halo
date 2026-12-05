@@ -8,7 +8,8 @@ max_tokens niah 128 / vt 30, repetition_penalty 1.0, stop at EOS only),
 same seed 42, same local substring scorer (cross-checked against the
 official RULER scorer for the baseline). Only the MODEL LOADING differs,
 because the swapped checkpoint is a GGUF that stock vLLM cannot load,
-and the KV-cache SIZING MODE differs (fixed 4 GiB, review #15 -- see
+and the KV-cache SIZING MODE differs (length-dependent fixed-KV floor,
+4 GiB at max_model_len <= 32768, 8 GiB at 65536, reviews #15/#17 -- see
 below); the prefill config, prompts, sampling and data are unchanged.
 
 Model loading (from Raamesh's hf_jobs_vllm.py, smoke Job 6b11f354,
@@ -89,20 +90,24 @@ Deviations from the baseline runner, all recorded in the manifest:
     exposed (fixed sizing disables it; True would mean a different
     sizing strategy than the reviewed one).
 
-KV-cache risk (measured, not guessed -- smoke Job 6b11f354 logs):
-  Available KV cache memory was 18.02 GiB for a 40,576-token capacity,
-  i.e. 18.02 * 1024**3 / 40576 = ~476,900 bytes/token, ~477 KB/token
-  (466 KiB/token). Extrapolated linearly: 8K needs ~3.64 GiB (fits),
-  32K needs ~14.55 GiB (fits, tight), 64K needs ~29.10 GiB (DOES NOT
-  FIT in ~18 GiB). The 64K swapped run may fail to allocate. Run 8K
-  first, then 32K, and only attempt 64K after 32K succeeds -- and
-  treat a 64K allocation failure as a loader limit, not a model
-  quality result. The per-token figure is an extrapolation from the
-  512-token smoke allocation (it includes GDN recurrent state, which
-  may allocate per-sequence/per-block rather than per-token), so the
-  real 64K behaviour must be measured, not assumed.
-  (Corrected Dec 3 2026 per ChatGPT review #5: the earlier draft said
-  ~427 KB/token, ~3.3/13.0/26.0 GiB -- that arithmetic was wrong.)
+KV-cache risk (measured, not guessed -- 8K/32K Job logs):
+  Pool bytes/block is ~54.53 MB (165 blocks x 54,525,952 B = 8.38 GiB
+  in the 8K log; 78 blocks at the 32K fixed run). One full-length
+  request needs attention ceil(max_model_len/832) + 3 GDN-group blocks:
+  43 at 32K (fits in the 78 the 4 GiB fixed cache gives), 82 at 64K
+  (does NOT fit in 78 -- the 4 GiB default cannot run 64K). The
+  length-dependent floor raises the cache to 8 GiB at 65536: 157
+  blocks, concurrency 1.91, ~125k tokens. Worst-case reserved total
+  at 64K on H200: 59.76 GiB weights + 8 GiB KV + ~27 GiB warmup
+  transient (measured 330,301 B/token scaling, 13.5 GiB at 32K) =
+  ~94.76 GiB vs ~140.5 GiB available -- 45.7 GiB margin. On 1x A100
+  64K is impossible regardless of KV size: 59.76 + ~27 = ~87 GiB >
+  79.25 GiB device. The old ~477 KB/token extrapolation from the
+  512-token smoke allocation is superseded by these block counts --
+  do not use it. First full-length prefill is the remaining OOM risk:
+  the ~27 GiB figure is an extrapolation of an exactly-measured 4x
+  scaling, and the fixed-cache path may allocate differently -- monitor
+  the Job log for it.
 
 Prompt + generation headroom at 8K (measured locally, Dec 3 2026,
 from data/baseline-8k/inspection_report.json, tokenizer counts of
@@ -269,8 +274,8 @@ def verify_engine_kv(llm, max_seq_length: int,
       - gpu_memory_utilization was not explicitly set (we omitted it;
         the requested value is None unless --gpu-memory-utilization
         was given explicitly),
-      - kv_cache_memory_bytes was passed as requested (4 GiB fixed,
-        review #15),
+      - kv_cache_memory_bytes was passed as requested (length-dependent
+        floor, reviews #15/#17),
       - enable_extensible_kv_cache is False when the flag is exposed
         (ENFORCED, exit 2, if True -- see Gate 1 below; fixed KV
         sizing disables the extensible cache, so True would mean a
@@ -324,10 +329,10 @@ def verify_engine_kv(llm, max_seq_length: int,
         anything about the engine's KV sizing).
       Gate 1: enable_extensible_kv_cache exposed and True -- the
         engine is running under a different memory-sizing strategy
-        than the reviewed one (fixed 4 GiB classic sizing, review
-        #15). If the flag is not exposed at all (None), that is
-        LOGGED ONLY and the run proceeds -- the attribute is not
-        guaranteed to exist on every config path.
+        than the reviewed one (length-dependent fixed-KV floor,
+        reviews #15/#17). If the flag is not exposed at all (None),
+        that is LOGGED ONLY and the run proceeds -- the attribute is
+        not guaranteed to exist on every config path.
       Gate 2: kv_cache_size_tokens missing (None) after engine
         init, or below max_seq_length.
     LOGGED-ONLY: kv_cache_memory_bytes, kv_cache_max_concurrency,
@@ -416,10 +421,10 @@ def verify_engine_kv(llm, max_seq_length: int,
                 "as the gate")
     print("GDN-2 ENGINE KV CHECK:", json.dumps(info, indent=2), flush=True)
     # Gate 1: extensible KV cache must be OFF when the flag is exposed
-    # (review #15: fixed 4 GiB classic sizing disables it). True
-    # would mean the engine is sizing from measured memory instead
-    # of the reviewed fixed value -- the extensible path that failed
-    # twice at 32K with 0 blocks fitting.
+    # (reviews #15/#17: the length-dependent fixed-KV floor disables
+    # it). True would mean the engine is sizing from measured memory
+    # instead of the reviewed fixed value -- the extensible path that
+    # failed twice at 32K with 0 blocks fitting.
     if info["enable_extensible_kv_cache"] is True:
         print("ERROR: enable_extensible_kv_cache is True -- the engine "
               "is running under extensible (measured-memory) sizing, "
@@ -496,15 +501,18 @@ def main() -> int:
                          "ignores gpu_memory_utilization.")
     ap.add_argument("--kv-cache-memory-bytes", type=int, default=4294967296,
                     help="Fixed KV cache size in bytes, passed to LLM() "
-                         "as kv_cache_memory_bytes (ChatGPT review #15: "
-                         "4 GiB fixed classic sizing, extensible KV cache "
-                         "disabled as a consequence). Sized against the "
-                         "MEASURED warmup transient (13.5 GiB reservation "
-                         "growth at 32K), not vLLM's static 14.91 GiB "
-                         "suggestion (which would OOM at the first "
-                         "prefill). Must stay <= ~5.4 GiB: 5 GiB leaves "
-                         "only 0.47 GiB margin, 6 GiB already fails the "
-                         "reservation arithmetic.")
+                         "as kv_cache_memory_bytes (ChatGPT reviews "
+                         "#15/#17: length-dependent floor -- 4 GiB at "
+                         "max_model_len <= 32768, raised to 8 GiB at "
+                         "65536 because 4 GiB gives only 78 blocks but "
+                         "one 64K request needs 82; an explicit larger "
+                         "value is respected, a smaller one is raised to "
+                         "the floor). Setting it disables the extensible "
+                         "KV cache. The 4 GiB default was sized against "
+                         "the MEASURED warmup transient (13.5 GiB "
+                         "reservation growth at 32K), not vLLM's static "
+                         "14.91 GiB suggestion (which would OOM at the "
+                         "first prefill).")
     ap.add_argument("--eval-commit", default=None,
                     help="Git commit of the eval scripts being run "
                          "(the entrypoint passes git rev-parse HEAD of the "
@@ -688,13 +696,17 @@ def main() -> int:
             "no effect here because kv_cache_memory_bytes is set, "
             "which vLLM 0.34.0 documents as ignoring "
             "gpu_memory_utilization.",
-            "KV cache is a FIXED 4 GiB (kv_cache_memory_bytes="
-            "4294967296, ChatGPT review #15): classic sizing, "
-            "extensible KV cache disabled. The cache-sizing MODE "
-            "differs from the baseline (vLLM default extensible "
+            f"KV cache is a FIXED size (kv_cache_memory_bytes="
+            f"{args.kv_cache_memory_bytes}, ChatGPT reviews #15/#17): "
+            "length-dependent floor, 4 GiB at max_model_len <= 32768, "
+            "8 GiB at 65536. At this run's max_model_len="
+            f"{args.max_seq_length} the effective size is "
+            f"{args.kv_cache_memory_bytes / 1024 ** 3:g} GiB. Classic "
+            "sizing, extensible KV cache disabled. The cache-sizing "
+            "MODE differs from the baseline (vLLM default extensible "
             "sizing); the prefill config, prompts, sampling and data "
             "are unchanged, so only the sizing mode differs, not the "
-            "eval. The 4 GiB value is sized against the MEASURED "
+            "eval. The 4 GiB default is sized against the MEASURED "
             "warmup transient (13.5 GiB reservation growth at 32K), "
             "not vLLM's static 14.91 GiB suggestion (which would OOM "
             "at the first prefill). The engine's effective KV "

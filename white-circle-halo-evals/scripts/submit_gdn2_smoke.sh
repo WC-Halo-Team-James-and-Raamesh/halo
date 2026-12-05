@@ -132,6 +132,16 @@ case "$CMD" in
 esac
 echo "Payload: $CMD"
 
+# Price for the SELECTED flavor (ChatGPT 64K re-review): the cost line
+# must print the flavor this Job actually runs on, not a fixed
+# a100-large $2.50/hr -- a 64K Job runs on h200 at $5.00/hr.
+case "$FLAVOR" in
+  a100-large) FLAVOR_PRICE="2.50";;
+  h200)       FLAVOR_PRICE="5.00";;
+  *) echo "ERROR: no price known for flavor $FLAVOR"; exit 1;;
+esac
+echo "This spends HF credits ($FLAVOR, \$$FLAVOR_PRICE/hr, billed per minute)."
+
 python3 "$HF_JOBS" run \
   --namespace "$NAMESPACE" \
   --image pytorch/pytorch:2.14.0-cuda13.0-cudnn9-devel \
