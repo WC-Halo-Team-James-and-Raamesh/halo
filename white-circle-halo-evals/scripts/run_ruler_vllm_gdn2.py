@@ -148,7 +148,7 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ.setdefault("TRITON_F32_DEFAULT", "ieee")
 
 sys.path.insert(0, str(Path(__file__).parent))
-from scoring import score_one  # noqa: E402
+from scoring import score_one, subtype_report  # noqa: E402
 
 TASKS = [
     "niah_single_1", "niah_single_2", "niah_single_3",
@@ -824,13 +824,30 @@ def main() -> int:
                     "finish_reason": out.outputs[0].finish_reason if out.outputs else None,
                     "num_tokens_generated": len(out.outputs[0].token_ids) if out.outputs else 0,
                 }
+                # Subtype metadata (overwrite task only -- ChatGPT
+                # overwrite re-review): kept in the record so the
+                # subtype split is reproducible from predictions.jsonl
+                # alone. RULER entries have no subtype key, so their
+                # records are unchanged.
+                if "subtype" in entry:
+                    record["subtype"] = entry.get("subtype")
+                    record["early_color"] = entry.get("early_color")
+                    record["later_color"] = entry.get("later_color")
                 scored.append(record)
                 f.write(json.dumps(record) + "\n")
                 f.flush()
         mean = sum(r["score"] for r in scored) / len(scored) if scored else None
+        # Subtype-level reporting (ChatGPT overwrite re-review): the
+        # overwrite mean and preservation mean separately, plus the
+        # count of ambiguous answers stating both colors. All None
+        # for tasks without subtype metadata (the 9 RULER tasks).
+        sub_report = subtype_report(scored)
         result = {
             "task": task, "context_length": args.max_seq_length,
             "num_samples": len(scored), "mean_score": mean,
+            "overwrite_mean": sub_report["overwrite_mean"],
+            "preservation_mean": sub_report["preservation_mean"],
+            "ambiguous_count": sub_report["ambiguous_count"],
             "seconds": round(time.time() - t0, 1),
             "raw_prompt_saved": True,
             "warning": ("SCORE ~0 -- stop and investigate before running longer lengths"
@@ -840,6 +857,11 @@ def main() -> int:
         manifest["tasks"][task] = result
         (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
         print(f"{task}: n={len(scored)} mean={mean} in {result['seconds']}s", flush=True)
+        # LOG-RECOVERY: the subtype means and ambiguous count are
+        # printed here, not only in results.json/manifest, so they
+        # survive in the Job logs when uploads fail.
+        if sub_report["ambiguous_count"] is not None:
+            print(f"SUBTYPE REPORT {task}: {json.dumps(sub_report)}", flush=True)
         if mean is not None and mean < 0.05:
             print(f"WARNING: {task} scored ~0. See README pass/fail -- do not "
                   f"proceed to longer lengths on this checkpoint.", flush=True)

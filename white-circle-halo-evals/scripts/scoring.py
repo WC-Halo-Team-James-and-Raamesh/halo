@@ -54,3 +54,62 @@ def score_examples(examples: list[dict]) -> dict:
         return {"n": 0, "mean": None}
     scores = [score_one(e.get("prediction", ""), e.get("expected_answer", "")) for e in examples]
     return {"n": len(examples), "mean": sum(scores) / len(scores)}
+
+
+def _single_expected(expected):
+    """The one expected value, or None when there is not exactly one
+    (a multiquery list has several; an empty one has none)."""
+    if isinstance(expected, list):
+        return expected[0] if len(expected) == 1 else None
+    return expected
+
+
+def is_ambiguous(prediction: str, early_color, expected) -> bool:
+    """True when the prediction contains BOTH the early color and the
+    expected color (normalised substring, case-sensitive like
+    score_one). Only meaningful when the two colors differ: for
+    preservation examples early == expected, so a correct answer is
+    not ambiguous -- containing the one color once is not hedging.
+    Catches answers like "blue, now green", which the substring
+    scorer awards 1 even though the model stated both values."""
+    early = normalise(str(early_color)) if early_color else ""
+    single = _single_expected(expected)
+    exp = normalise(str(single)) if single else ""
+    if not early or not exp or early == exp:
+        return False
+    pred = normalise(prediction)
+    return early in pred and exp in pred
+
+
+def subtype_report(records: list[dict]) -> dict:
+    """Subtype-level metrics for tasks with subtype metadata (the
+    overwrite task: records carry "subtype", "score", "early_color",
+    "expected_answer", "actual_answer"). Returns the overwrite mean,
+    the preservation mean, per-subtype counts, and the ambiguous
+    count. When no record carries a subtype (the 9 RULER tasks) all
+    means are None and the ambiguous count is None -- not applicable,
+    not zero."""
+    by_subtype: dict[str, list[float]] = {}
+    ambiguous = 0
+    has_subtype = False
+    for r in records:
+        subtype = r.get("subtype")
+        if not subtype:
+            continue
+        has_subtype = True
+        by_subtype.setdefault(subtype, []).append(r["score"])
+        if is_ambiguous(r.get("actual_answer", ""), r.get("early_color"),
+                        r.get("expected_answer")):
+            ambiguous += 1
+
+    def mean(subtype: str):
+        scores = by_subtype.get(subtype)
+        return sum(scores) / len(scores) if scores else None
+
+    return {
+        "overwrite_mean": mean("overwrite"),
+        "preservation_mean": mean("preservation"),
+        "overwrite_n": len(by_subtype.get("overwrite", [])),
+        "preservation_n": len(by_subtype.get("preservation", [])),
+        "ambiguous_count": ambiguous if has_subtype else None,
+    }

@@ -52,6 +52,14 @@ case "$LENGTH" in
   65536) LABEL="gdn2-64k"; TIMEOUT="6h"; FLAVOR="h200";;
   *) echo "ERROR: unsupported LENGTH=$LENGTH (8192, 32768, or 65536)"; exit 1;;
 esac
+# Custom-task settings (ChatGPT overwrite re-review): empty by default,
+# so the 9-task RULER runs are unchanged. When set, the entrypoint
+# runs one custom task under the override label (e.g. overwrite-8k-gdn2
+# / overwrite-8k / overwrite_1). Defaults keep the 9-task runs unchanged.
+LABEL_OVERRIDE="${LABEL_OVERRIDE:-}"
+DATA_LABEL_OVERRIDE="${DATA_LABEL_OVERRIDE:-}"
+TASKS="${TASKS:-}"
+LABEL="${LABEL_OVERRIDE:-$LABEL}"
 # TIMEOUT and FLAVOR are FIXED per length: no ${TIMEOUT:-...} /
 # ${FLAVOR:-...} env override. 64K runs on h200 (1x H200 141 GB,
 # $5.00/hr, verified via `hf_jobs.py hardware`): 64K cannot fit on
@@ -86,7 +94,9 @@ echo "  eval repo:   $EVAL_REPO (branch $EVAL_BRANCH)"
 echo "  upload repo: $UPLOAD_REPO"
 echo "  model:       RaameshB/qwen38-27b-gdn2-bf16-gguf (GGUF, patched vLLM)"
 echo "  namespace:   $NAMESPACE"
-echo "This spends HF credits (a100-large, \$2.50/hr, billed per minute)."
+[ -n "$LABEL_OVERRIDE" ] && echo "  label override: $LABEL_OVERRIDE"
+[ -n "$DATA_LABEL_OVERRIDE" ] && echo "  data label override: $DATA_LABEL_OVERRIDE"
+[ -n "$TASKS" ] && echo "  tasks: $TASKS"
 
 # Remote command payload. The EVAL_*/UPLOAD_REPO/MODE/LENGTH values are
 # expanded LOCALLY here (they are set by this script), but the git clone
@@ -100,7 +110,7 @@ echo "This spends HF credits (a100-large, \$2.50/hr, billed per minute)."
 # chatgpt-gdn2-review-2.md). Verify the references survived before
 # submitting: if they were expanded locally to empty, abort.
 CMD="apt-get update -qq && apt-get install -y -qq git; \
-export EVAL_REPO='$EVAL_REPO' EVAL_BRANCH='$EVAL_BRANCH' UPLOAD_REPO='$UPLOAD_REPO' MODE='gdn2' LENGTH='$LENGTH'; \
+export EVAL_REPO='$EVAL_REPO' EVAL_BRANCH='$EVAL_BRANCH' UPLOAD_REPO='$UPLOAD_REPO' MODE='gdn2' LENGTH='$LENGTH' LABEL_OVERRIDE='$LABEL_OVERRIDE' DATA_LABEL_OVERRIDE='$DATA_LABEL_OVERRIDE' TASKS='$TASKS'; \
 git clone --depth 1 --branch \"\$EVAL_BRANCH\" \"\$EVAL_REPO\" /workspace/evals && \
 HEAD_SHA=\$(git -C /workspace/evals rev-parse HEAD); echo \"CHECKOUT SHA: \$HEAD_SHA\"; [ \"\$HEAD_SHA\" = '$EXPECTED_SHA' ] || { echo \"WRONG CHECKOUT, STOPPING (expected $EXPECTED_SHA)\"; exit 1; }; \
 bash /workspace/evals/white-circle-halo-evals/scripts/job_entrypoint_gdn2.sh"

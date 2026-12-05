@@ -22,6 +22,10 @@
 #                 below -- a surrogate-passed token is NOT valid in-Job).
 #   MODE        - "smoke" (8K, 5/task) or "baseline" (LENGTH=8192/32768/65536,
 #                 SAMPLES 25 at 8K, 50 at 32K/64K; see configs/baseline_config.json)
+#   LABEL_OVERRIDE / DATA_LABEL_OVERRIDE / TASKS - overwrite-task runs
+#                 (see the LABEL comment in baseline mode below)
+#   MAX_NUM_SEQS - batch concurrency for the runner (default: runner
+#                 default, 4 at 8K / 1 at >=32K); overwrite runs set 1
 #   MODEL_REVISION - exact commit SHA; defaults to the pinned smoke SHA
 #                 37561816e66b5b9153b1b64c10968c18c1e6f4a0.
 set -euo pipefail
@@ -149,10 +153,17 @@ export VLLM_USE_FLASHINFER_SAMPLER=0
 #    uploads the whole output dir every 2 minutes, so a crash in a later
 #    task cannot destroy earlier tasks' results (they are already in the
 #    HF dataset repo). The final upload below catches the last files.
+# MAX_NUM_SEQS (ChatGPT overwrite re-review): the baseline runner
+# defaults to 4 at 8K while the GDN-2 runner hardcodes 1 -- overwrite
+# runs set MAX_NUM_SEQS=1 so both models run one sequence at a time
+# (same batch concurrency, not just same sampling). Unset = the runner
+# default (4 at 8K, 1 at >=32K); the 9-task RULER runs are unchanged.
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-}"
 python3 "$EVALS/scripts/run_ruler_vllm.py" \
   --data-dir "$DATA_DIR" --out-dir "$OUT_DIR" \
   --max-seq-length "$MAXLEN" --num-samples "$SAMPLES" \
   ${MODEL_REVISION:+--revision "$MODEL_REVISION"} \
+  ${MAX_NUM_SEQS:+--max-num-seqs "$MAX_NUM_SEQS"} \
   ${TASKS:+--tasks "$TASKS"} &
 RUNNER_PID=$!
 RUNNER_STATUS=0
