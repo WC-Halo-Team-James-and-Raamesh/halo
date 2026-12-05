@@ -1,4 +1,4 @@
-"""Generate the custom overwrite / interference task (8K, 25 examples).
+"""Generate the custom overwrite / interference task (8K default, 32K via --length).
 
 Why this task exists (ChatGPT critique #1): GDN-2 decouples the erase gate
 (b_t, key side) from the write gate (w_t, value side). The standard RULER
@@ -24,21 +24,30 @@ Format matches the RULER records the runners already read:
 index, input, outputs (list with one color word), length,
 length_w_model_temp, answer_prefix, token_position_answer, plus extra
 metadata keys (subtype, project, early_color, later_color) that the
-scorer ignores. Scoring is the shared scripts/scoring.py substring
-rule: expected color word must appear in the normalised prediction.
+scorer ignores. Scoring is the shared scripts/scoring.py rule (v2:
+overwrite_strict_mean -- expected color present AND early color
+absent -- reported alongside the lenient overwrite_mean).
 
 Haystack filler is Paul Graham essays (the same source RULER uses),
-so the task reads like the other 8K tasks. Target prompt length is
-~8000 tokens (input + answer_prefix), same scale as baseline-8k, so
-prompt + 128 generation tokens fits max_model_len 8192 with slack.
+so the task reads like the other tasks at the same length. Target
+prompt length is ~length-192 tokens (input + answer_prefix), so
+prompt + 128 generation tokens fits max_model_len with slack.
 
 Deterministic: seed 42, one RNG stream. CPU only, tokenizer only.
-Run:  venv/bin/python scripts/generate_overwrite_data.py
-Output: data/overwrite-8k/overwrite_1/test.jsonl + data_manifest.json
+Run:  venv/bin/python scripts/generate_overwrite_data.py [--length 32768]
+Output: data/overwrite-{8k,32k}/overwrite_1/test.jsonl + data_manifest.json
+
+Filler reuse: the essay pool holds ~700K tokens, so 25 examples at
+32K (~800K tokens) cannot draw without replacement. At --length
+32768 each example draws from a freshly shuffled copy of the pool
+(same seed, deterministic); at 8K the original single-shuffle,
+sequential draw is kept, so regenerating 8K reproduces the committed
+data byte-for-byte.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import random
 import re
@@ -50,10 +59,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 SEED = 42
 NUM_SAMPLES = 25
-TARGET_PROMPT_TOKENS = 8000
-MAX_PROMPT_TOKENS = 8064  # 8064 + 128 gen = 8192 = max_model_len
 TOKENIZER_PATH = "Qwen/Qwen3.8-27B"
-OUT_DIR = ROOT / "data" / "overwrite-8k" / "overwrite_1"
 ESSAYS_PATH = ROOT / "work" / "ruler-src" / "RULER" / "scripts" / "data" / "synthetic" / "json" / "PaulGrahamEssays.json"
 
 COLORS = [
@@ -84,6 +90,21 @@ def split_sentences(text: str) -> list[str]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--length", type=int, default=8192,
+                        choices=[8192, 32768],
+                        help="max_model_len for the task (default 8192)")
+    args = parser.parse_args()
+    length = args.length
+    target_prompt_tokens = length - 192
+    max_prompt_tokens = length - 128  # max + 128 gen = max_model_len
+    out_dir = ROOT / "data" / f"overwrite-{length // 1024}k" / "overwrite_1"
+    # The essay pool holds ~700K tokens: 25 examples at 32K need ~800K,
+    # so 32K draws each example's filler from a freshly shuffled copy.
+    # At 8K the original single-shuffle draw is kept, so regenerating
+    # 8K reproduces the committed data byte-for-byte.
+    reuse_filler = length > 8192
+
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(TOKENIZER_PATH)
@@ -96,22 +117,32 @@ def main() -> int:
     print(f"usable filler sentences (5-80 tokens): {len(usable)}")
 
     rng = random.Random(SEED)
-    rng.shuffle(usable)  # one shuffled pool; examples draw in order
-    pool_idx = 0
 
-    def take_filler(budget_tokens: int) -> tuple[str, int]:
-        """Take filler sentences until budget_tokens is reached/exceeded."""
-        nonlocal pool_idx
-        chunks, total = [], 0
-        while total < budget_tokens and pool_idx < len(usable):
-            s, n = usable[pool_idx]
-            pool_idx += 1
-            chunks.append(s)
-            total += n
-        return " ".join(chunks), total
+    def make_taker(pool):
+        idx = [0]
+
+        def take(budget_tokens: int) -> tuple[str, int]:
+            """Take filler sentences until budget_tokens is reached/exceeded."""
+            chunks, total = [], 0
+            while total < budget_tokens and idx[0] < len(pool):
+                s, n = pool[idx[0]]
+                idx[0] += 1
+                chunks.append(s)
+                total += n
+            return " ".join(chunks), total
+
+        return take
+
+    if not reuse_filler:
+        rng.shuffle(usable)  # one shuffled pool; examples draw in order
+        take_filler = make_taker(usable)
 
     records = []
     for i in range(NUM_SAMPLES):
+        if reuse_filler:
+            pool = usable[:]
+            rng.shuffle(pool)
+            take_filler = make_taker(pool)
         subtype = "overwrite" if i % 2 == 0 else "preservation"
         project = PROJECTS[i]
         others = [p for p in PROJECTS if p != project]
@@ -159,7 +190,7 @@ def main() -> int:
         # fills the rest. Fixed part first, then filler in three blocks.
         fixed_text = header + early_fact + " " + later + " " + distractors + question
         fixed_tokens = len(tok.encode(fixed_text)) + len(tok.encode(answer_prefix))
-        filler_budget = TARGET_PROMPT_TOKENS - fixed_tokens
+        filler_budget = target_prompt_tokens - fixed_tokens
         # Split filler into three blocks: before the fact, between fact
         # and update, after the update (so the facts are genuinely buried).
         b1 = int(filler_budget * 0.30)
@@ -175,12 +206,12 @@ def main() -> int:
         input_text = body + question
         prompt_tokens = len(tok.encode(input_text)) + len(tok.encode(answer_prefix))
         # Trim trailing filler sentences if we overshot the hard cap.
-        while prompt_tokens > MAX_PROMPT_TOKENS:
+        while prompt_tokens > max_prompt_tokens:
             # Drop the last filler sentence of block 3 (re-tokenize cheaply
             # because blocks are small relative to the whole prompt).
             f3_sents = re.split(r"(?<=[.!?])\s+", f3)
             if len(f3_sents) <= 1:
-                raise RuntimeError(f"example {i}: cannot trim to fit 8192")
+                raise RuntimeError(f"example {i}: cannot trim to fit {length}")
             f3 = " ".join(f3_sents[:-1])
             body = (
                 header + f1 + " " + early_fact + " " + f2 + " " + later + " "
@@ -188,7 +219,7 @@ def main() -> int:
             )
             input_text = body + question
             prompt_tokens = len(tok.encode(input_text)) + len(tok.encode(answer_prefix))
-        if prompt_tokens < 7900:
+        if prompt_tokens < target_prompt_tokens - 100:
             raise RuntimeError(f"example {i}: prompt too short ({prompt_tokens})")
 
         token_position_answer = len(tok.encode(body))
@@ -210,8 +241,8 @@ def main() -> int:
             f"expected={expected[0]:6s} prompt_tokens={prompt_tokens}"
         )
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    with open(OUT_DIR / "test.jsonl", "w") as f:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / "test.jsonl", "w") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
     manifest = {
@@ -224,16 +255,16 @@ def main() -> int:
         "tokenizer_path": TOKENIZER_PATH,
         "model_template_type": "base",
         "num_samples": NUM_SAMPLES,
-        "max_seq_length": 8192,
+        "max_seq_length": length,
         "seed": SEED,
         "subtypes": {
             "overwrite": sum(1 for r in records if r["subtype"] == "overwrite"),
             "preservation": sum(1 for r in records if r["subtype"] == "preservation"),
         },
     }
-    with open(OUT_DIR.parent / "data_manifest.json", "w") as f:
+    with open(out_dir.parent / "data_manifest.json", "w") as f:
         json.dump(manifest, f, indent=1)
-    print(f"wrote {len(records)} records to {OUT_DIR / 'test.jsonl'}")
+    print(f"wrote {len(records)} records to {out_dir / 'test.jsonl'}")
     return 0
 
 
